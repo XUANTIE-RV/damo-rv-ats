@@ -1756,4 +1756,60 @@ void compact_unpack_from_storage(const void *storage_data, uint64_t len,
 	}
 }
 
+/* long double is binary128 on riscv64 (psABI), so sums of up to a few hundred
+ * fp64 values are accurate far beyond the tolerance below. */
+template <typename T, typename U>
+long double cf_to_long_double(const c_check_f<T, U> &x)
+{
+	return static_cast<long double>(x.m_data.fdata);
+}
+
+/* vfredusum/vfwredusum may use any reduction tree (norm:vfredusum_op), so the
+ * result is not unique. Accept hw if it is within the error bound valid for
+ * every tree, with m = 1 + active elements, u = unit roundoff of the result
+ * format and S the exact sum:
+ *
+ *     |hw - S| <= m*u / (1 - m*u) * (|vs1[0]| + sum |vs2[j]|)
+ *
+ * An infinite result is accepted if the sum of magnitudes can overflow.
+ * Returns false if hw is rejected or the bound does not apply (non-finite
+ * operand, m*u >= 0.5); the caller then compares with the ordered sum. */
+template <typename Ts2, typename Td>
+bool fp_red_usum_accepts(const Td &vs1, const Ts2 *vs2, uint64_t vl,
+			 const uint8_t *vm_data, const Td &hw)
+{
+	long double s = cf_to_long_double(vs1);
+	long double sum = s;
+	long double sum_abs = fabsl(s);
+	bool finite = std::isfinite(s);
+	uint64_t m = 1;
+
+	for (uint64_t j = 0; j < vl; j++) {
+		if (vm_data && !(vm_data[j / 8] & (1u << (j % 8))))
+			continue;
+		long double x = cf_to_long_double(vs2[j]);
+		finite = finite && std::isfinite(x);
+		sum += x;
+		sum_abs += fabsl(x);
+		m++;
+	}
+	if (!finite)
+		return false;
+
+	using traits = fp_traits<typename Td::value_type>;
+	long double u = ldexpl(1.0L, -(traits::man_bits + 1));
+	long double mu = static_cast<long double>(m) * u;
+	if (mu >= 0.5L)
+		return false;
+
+	long double max_normal =
+		ldexpl(2.0L - ldexpl(1.0L, -traits::man_bits), traits::bias);
+	long double r = cf_to_long_double(hw);
+	if (!std::isfinite(r))
+		return sum_abs > max_normal;
+
+	long double gamma = mu / (1.0L - mu);
+	return fabsl(r - sum) <= gamma * sum_abs;
+}
+
 #endif

@@ -80,6 +80,14 @@ template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 		accumulator = accumulator + vs2_data[j];
 	}
 
+	/* The ordered sum is only one valid result (norm:vfredusum_op) */
+	Td *hw_data = static_cast<Td *>(
+		cur_data.map_afterinst_typed_value["vd"].get());
+	if (hw_data && fp_red_usum_accepts<Ts2, Td>(
+			       vs1_data[0], vs2_data, vector_cfg.len,
+			       vm_bit ? nullptr : vm_data, hw_data[0]))
+		accumulator = hw_data[0];
+
 	selfcheck_data[0] = accumulator;
 	return 0;
 }
