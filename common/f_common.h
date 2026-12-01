@@ -749,7 +749,9 @@ template <typename T, typename U> class c_check_f {
 	{
 		std::uniform_int_distribution<uint64_t> dist;
 		c_check_f<T, U> result;
-		result.m_data.idata = dist(global_rng) & ((1ull << bits) - 1);
+		/* 1ull << 64 is undefined (gives 0 on RISC-V) */
+		uint64_t mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1);
+		result.m_data.idata = dist(global_rng) & mask;
 		return result;
 	}
 
