@@ -92,7 +92,12 @@ damo-rv-ats/
 
 ## 环境依赖
 
-- **交叉编译工具链** — `riscv64-unknown-linux-gnu-g++`（默认），或 `COMPILER=clang` 时的 `riscv64-unknown-linux-gnu-clang++`；C++17，静态链接产物
+- **工具链** — `$(CROSS_COMPILE)g++`（默认），或 `COMPILER=clang` 时的
+  `$(CROSS_COMPILE)clang++`。
+  编译使用 C++17，并生成静态链接的产物。
+  `CROSS_COMPILE` 默认为空（本机构建）。
+  在其他主机上请设置，例如 `riscv64-unknown-linux-gnu-` 或
+  `riscv64-linux-gnu-`（Debian/Ubuntu）
 - **QEMU user 模式** — `qemu-riscv64`（`xlen=32` 时为 `qemu-riscv32`）
 - **可选，仅裸机流程需要** — `riscv64-unknown-elf-gcc` 与 `objdump`、`qemu-system-riscv64`、`sail_riscv_sim`
 
@@ -106,6 +111,7 @@ damo-rv-ats/
 make                          # 构建默认 EXTENSIONS 列表中的所有扩展
 make EXTENSIONS="vx zvbb"     # 构建指定子集
 make COMPILER=clang           # 使用 clang 构建
+make CROSS_COMPILE=<prefix>   # 工具链前缀（默认为空）
 make xlen=32                  # 构建 rv32 目标
 make DEBUG=1                  # 以 -O0 -g 构建
 
