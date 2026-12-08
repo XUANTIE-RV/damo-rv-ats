@@ -92,7 +92,12 @@ Every extension directory holds one `.cpp` per instruction and a `Makefile` expo
 
 ## Prerequisites
 
-- **Cross toolchain** — `riscv64-unknown-linux-gnu-g++` (default) or `riscv64-unknown-linux-gnu-clang++` with `COMPILER=clang`; C++17, statically linked output
+- **Toolchain** — `$(CROSS_COMPILE)g++` (default) or
+  `$(CROSS_COMPILE)clang++` with `COMPILER=clang`.
+  Compilation uses C++17 and produces statically linked output.
+  `CROSS_COMPILE` is empty by default (native build).
+  On other hosts set it, e.g. `riscv64-unknown-linux-gnu-` or
+  `riscv64-linux-gnu-` (Debian/Ubuntu)
 - **QEMU user mode** — `qemu-riscv64` (or `qemu-riscv32` for `xlen=32`)
 - **Optional, bare-metal flow only** — `riscv64-unknown-elf-gcc` and `objdump`, `qemu-system-riscv64`, `sail_riscv_sim`
 
@@ -106,6 +111,7 @@ Every extension directory holds one `.cpp` per instruction and a `Makefile` expo
 make                          # Build every extension in the default EXTENSIONS list
 make EXTENSIONS="vx zvbb"     # Build a subset
 make COMPILER=clang           # Build with clang
+make CROSS_COMPILE=<prefix>   # Toolchain prefix (default: none)
 make xlen=32                  # Build for rv32
 make DEBUG=1                  # Build with -O0 -g
 

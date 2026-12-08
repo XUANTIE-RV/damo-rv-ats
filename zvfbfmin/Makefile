@@ -9,11 +9,11 @@ UNAME_M := $(shell uname -m)
 COMPILER ?= gcc
 
 ifeq ($(COMPILER),clang)
-CC := riscv64-unknown-linux-gnu-clang
-CXX := riscv64-unknown-linux-gnu-clang++
+CC := $(CROSS_COMPILE)clang
+CXX := $(CROSS_COMPILE)clang++
 else
-CC := riscv64-unknown-linux-gnu-gcc
-CXX := riscv64-unknown-linux-gnu-g++
+CC := $(CROSS_COMPILE)gcc
+CXX := $(CROSS_COMPILE)g++
 endif
 
 CFLAGS :=  -march=rv$(xlen)gcv_zvfbfmin -static -Os -ffunction-sections -fdata-sections -I../common -I../thirdparty -std=c++17
