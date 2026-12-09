@@ -130,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [vx, vf, vls]
+        suite: [vector.int, vector.float, vector.ldst]
 
     steps:
       - name: Checkout code
