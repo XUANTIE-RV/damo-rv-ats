@@ -1,5 +1,26 @@
-#ifndef __f_common__
-#define __f_common__
+/*
+ * Copyright (c) 2026 Alibaba Group.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* float_type.h - the floating-point / narrow-integer FORMAT and BIT MODEL of the
+ * framework: the sub-byte integer types, the narrow float formats, their
+ * fp_traits descriptors, the c_check_f bit-level wrapper, the change_f
+ * format-conversion model, and the bit-packed storage (un)packer they share.
+ *
+ * This is the part of the old float layer that carries NO vector context: it
+ * speaks only framework.h and the standard library.  That is why the integer
+ * vector layer (vector_common.h) - and any other layer that needs the bit model
+ * but not the f-register datapath - includes THIS header instead of
+ * float_common.h, and why float_common.h now sits above vector_common.h as the
+ * vector floating-point layer proper (the f-register datapath).
+ *
+ * Golden models are still not part of any framework header: a case computes its
+ * own expected result and hands it to check_single_error()/check_multi_error().
+ */
+
+#ifndef __float_type__
+#define __float_type__
 
 #include "framework.h"
 
@@ -403,8 +424,16 @@ template <typename T, typename U> class c_check_f {
 	inline static uint8_t sign_bit;
 	inline static uint8_t exp_bit;
 	inline static uint8_t man_bit;
-	inline static uint8_t bits;
 	inline static U exp_bias;
+	/* Format width, and the mask that keeps generated bits inside it.  Both
+	 * are compile-time constants: the width used to live in a mutable static
+	 * written by every constructor, so whether the mask in get_class_rand()
+	 * was folded away or evaluated at runtime - where the shift count is
+	 * taken modulo 64 and the mask of a 64-bit format collapses to 0, which
+	 * made every random e64 operand +0.0 - depended on the compiler and the
+	 * optimisation level rather than on this source. */
+	static constexpr int bits = fp_traits<T>::total_bits;
+	static constexpr U value_mask = low_mask<U>(bits);
 	c_check_f()
 		: m_data{}
 	{
@@ -413,7 +442,6 @@ template <typename T, typename U> class c_check_f {
 		sign_bit = fp_traits<T>::sign_bits;
 		exp_bit = fp_traits<T>::exp_bits;
 		man_bit = fp_traits<T>::man_bits;
-		bits = fp_traits<T>::total_bits;
 		exp_bias = fp_traits<T>::bias;
 		m_data.idata = 0;
 	}
@@ -432,7 +460,6 @@ template <typename T, typename U> class c_check_f {
 		this->exp_bias = other.exp_bias;
 		this->exp_bit = other.exp_bit;
 		this->man_bit = other.man_bit;
-		this->bits = other.bits;
 	}
 
 	c_check_f &operator=(const c_check_f &other)
@@ -445,7 +472,6 @@ template <typename T, typename U> class c_check_f {
 		this->exp_bias = other.exp_bias;
 		this->exp_bit = other.exp_bit;
 		this->man_bit = other.man_bit;
-		this->bits = other.bits;
 		return *this;
 	}
 
@@ -607,7 +633,21 @@ template <typename T, typename U> class c_check_f {
 				"current floating-point format has not NAN");
 		c_check_f<T, U> result;
 		result.m_set_exp((1ull << (exp_bit)) - 1);
-		result.m_set_man((1u << (man_bit - 1)));
+		if constexpr (std::is_same_v<T, e4m3> ||
+			      std::is_same_v<T, e5m2>) {
+			/* OCP FP8 spec: "the cNaN of E4M3 and E5M2 is all
+			 * 0x7F", i.e. every mantissa bit is set.
+			 * This differs from the RISC-V canonical-NaN convention
+			 * (mantissa MSB only) used for the IEEE-style formats
+			 * below: E4M3's max_unsigned_normal already occupies
+			 * exp=all-1s (unlike IEEE formats, which reserve that
+			 * exponent entirely for Inf/NaN), so an MSB-only
+			 * mantissa would not exceed max_unsigned_normal and
+			 * m_is_nan() would reject it as not-a-NaN. */
+			result.m_set_man((1u << (man_bit)) - 1);
+		} else {
+			result.m_set_man((1u << (man_bit - 1)));
+		}
 		if (!result.m_is_nan())
 			throw std::runtime_error(
 				"current floating-point format has not CNaN");
@@ -749,7 +789,8 @@ template <typename T, typename U> class c_check_f {
 	{
 		std::uniform_int_distribution<uint64_t> dist;
 		c_check_f<T, U> result;
-		result.m_data.idata = dist(global_rng) & ((1ull << bits) - 1);
+		result.m_data.idata = static_cast<U>(dist(global_rng)) &
+				      value_mask;
 		return result;
 	}
 
@@ -932,6 +973,31 @@ int64_t low_bit(int64_t x)
 	return x & (-x);
 }
 
+/* Overflow ("infinity") result for a destination floating-point format.
+ * Formats that cannot represent infinity (the OCP MX narrow formats
+ * E2M1/E4M3/E8M0 and friends) must saturate instead of throwing: per the
+ * OCP MX convention an out-of-range result maps to the largest finite
+ * magnitude, except E4M3/E8M0 whose all-ones-exponent encoding is NaN, so
+ * they map to a canonical NaN.
+ * Formats with a real infinity return a signed Inf.  change_f() must route
+ * every overflow here rather than calling c_check_f::get_inf() directly,
+ * because get_inf() throws for the no-infinity formats; this preserves the
+ * long-standing get_inf() contract the FP8<->FP4 model relies on.  U is the
+ * destination c_check_f<T,U>; U::value_type is the format. */
+template <typename U> U change_f_overflow(int sign)
+{
+	using DT = typename U::value_type;
+	if constexpr (!fp_traits<DT>::has_inf) {
+		if constexpr (std::is_same_v<DT, e4m3> ||
+			      std::is_same_v<DT, e8m0>)
+			return U::get_cnan(sign);
+		else
+			return U::get_max_normal(sign);
+	} else {
+		return U::get_inf(sign);
+	}
+}
+
 template <typename T, typename U>
 U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 {
@@ -964,7 +1030,14 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 			} else {
 				fflag |= NX_FLAG;
 				fflag |= OF_FLAG;
-				return dst.get_inf(sign);
+				if constexpr (std::is_same_v<
+						      decltype(dst.m_data.fdata),
+						      e4m3>) {
+					/* E4M3 has no Inf: an overflowing result
+					 * becomes the canonical NaN (OCP FP8 spec). */
+					return dst.get_cnan(sign);
+				}
+				return change_f_overflow<U>(sign);
 			}
 		} else {
 			// 修复可疑点 1.2：处理零值输入
@@ -1147,7 +1220,7 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 						      e4m3>) {
 					return dst.get_cnan(sign);
 				}
-				return dst.get_inf(sign);
+				return change_f_overflow<U>(sign);
 			}
 		}
 		if (src.m_is_zero())
@@ -1245,7 +1318,14 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 			     std::is_same_v<decltype(dst.m_data.fdata), e5m2>)) {
 				return dst.get_max_normal(sign);
 			}
-			return dst.get_inf(sign);
+			if constexpr (std::is_same_v<decltype(dst.m_data.fdata),
+						     e4m3>) {
+				/* E4M3 has no Inf: an overflowing result becomes
+				 * the canonical NaN, since E4M3 cannot represent
+				 * infinity (OCP FP8 semantics). */
+				return dst.get_cnan(sign);
+			}
+			return change_f_overflow<U>(sign);
 		} else if (temp_exp == exp_max) {
 			if constexpr (std::is_same_v<decltype(dst.m_data.fdata),
 						     e4m3>) {
@@ -1254,7 +1334,11 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 					if (sat == 1) {
 						return dst.get_max_normal(sign);
 					}
-					return dst.get_inf(sign);
+					/* E4M3 has no Inf: overflow at the
+					 * max-exponent boundary becomes the
+					 * canonical NaN, matching the src-is-Inf
+					 * branch above. */
+					return dst.get_cnan(sign);
 				} else {
 					dst.m_set_exp(temp_exp);
 					dst.m_set_man(frac_cut + carry);
@@ -1268,7 +1352,7 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 					if (sat == 1) {
 						return dst.get_max_normal(sign);
 					}
-					return dst.get_inf(sign);
+					return change_f_overflow<U>(sign);
 				} else {
 					dst.m_set_exp(temp_exp);
 					dst.m_set_man(frac_cut + carry);
@@ -1279,7 +1363,7 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 						     e8m0>) {
 				if (frac_cut + carry > 0) {
 					fflag |= OF_FLAG;
-					return dst.get_inf(sign);
+					return change_f_overflow<U>(sign);
 				} else {
 					dst.m_set_exp(temp_exp);
 					dst.m_set_man(frac_cut + carry);
@@ -1294,7 +1378,7 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 						    e5m2>)) {
 					return dst.get_max_normal(sign);
 				}
-				return dst.get_inf(sign);
+				return change_f_overflow<U>(sign);
 			}
 		} else if (temp_exp == exp_max - 1) {
 			if (frac_cut + carry > (1ull << dst.man_bit) - 1) {
@@ -1313,7 +1397,7 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 					if (sat == 1) {
 						return dst.get_max_normal(sign);
 					}
-					return dst.get_inf(sign);
+					return change_f_overflow<U>(sign);
 				}
 			}
 			dst.m_set_exp(temp_exp);
@@ -1344,12 +1428,11 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 			// 继续执行后续的舍入和下溢处理逻辑
 		}
 
-		// 修复可疑点 3.6：UF_FLAG 设置条件
-		// 当下溢发生时（结果是次正规数或零），且存在精度损失时设置 UF_FLAG
-		// 当前条件检查尾数是否未溢出，结合后续的舍入逻辑判断是否需要设置 UF_FLAG
-		if (frac_cut + carry <= ((1 << dst.man_bit) - 1)) {
-			fflag |= UF_FLAG;
-		}
+		/* UF is NOT set here: underflow requires tininess AFTER
+		 * rounding combined with inexactness, and neither is settled
+		 * before the de-normalizing shift/drain below. Flag-asserting
+		 * consumers derive UF from change_f_flags_uf_patch (NX && tiny
+		 * dst); an exact subnormal result must raise no flags. */
 
 		tail = tail | r;
 		r = g;
@@ -1365,11 +1448,46 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 		}
 
 		if (temp_exp < 0) {
+			/* Extreme underflow: the shift loop drained every
+			 * significant bit into sticky while temp_exp is still
+			 * negative, so the exact magnitude is strictly below
+			 * half the minimum subnormal and only a nonzero
+			 * remainder is left. RNE, RMM and RTZ round this to
+			 * zero; the directed modes round away from zero to the
+			 * minimum subnormal instead: RUP (frm=3) for a positive
+			 * value, RDN (frm=2) for a negative value. ROD (frm=8)
+			 * forces an odd result and zero is even, so any nonzero
+			 * remainder rounds to the minimum subnormal of the
+			 * value's sign. */
+			if (tail != 0) {
+				/* A nonzero drained remainder makes either
+				 * outcome (zero or the minimum subnormal)
+				 * inexact: the rounded result differs from the
+				 * operand, so NX accompanies the tininess. */
+				fflag |= NX_FLAG;
+				if ((frm == 3 && sign == 0) ||
+				    (frm == 2 && sign == 1) || frm == 8)
+					return dst.get_min_denormal(sign);
+			}
 			return dst.get_zero(sign);
 		}
 
+		/* Denormal round-carry must use the current retained LSB
+		 * (frac_cut & 1) after the de-normalizing shift above, not the
+		 * stale `lsb` captured for the normal path. Reusing the stale
+		 * value breaks RNE tie-to-even for denormal results: e.g.
+		 * BF16 0x3c10 (= 2^-7 * 1.125) -> E4M3 is an exact 4.5-ULP tie
+		 * that must round to man=4 (even), but stale lsb=1 made
+		 * get_round_carry return 1 and wrongly produced man=5. */
+		/* Bits shifted out below the subnormal LSB by the de-normalizing
+		 * shift and the drain loop take part in this rounding but were
+		 * not seen by the NX decision made for the normal-path
+		 * alignment above: a nonzero guard/round/sticky here makes the
+		 * result inexact. */
+		if ((g | r | tail) != 0)
+			fflag |= NX_FLAG;
 		carry = get_round_carry<decltype(dst.m_data.idata)>(
-			frm, sign, lsb, g, r | tail);
+			frm, sign, frac_cut & 1, g, r | tail);
 
 		if (frac_cut + carry == (1 << dst.man_bit)) {
 			// 修复可疑点 3.7：检查增加后的指数是否超出最大值
@@ -1387,7 +1505,14 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 						    e5m2>)) {
 					return dst.get_max_normal(sign);
 				}
-				return dst.get_inf(sign);
+				if constexpr (std::is_same_v<
+						      decltype(dst.m_data.fdata),
+						      e4m3>) {
+					/* E4M3 has no Inf: an overflowing result
+					 * becomes the canonical NaN (OCP FP8 spec). */
+					return dst.get_cnan(sign);
+				}
+				return change_f_overflow<U>(sign);
 			}
 
 			dst.m_set_exp(temp_exp);
@@ -1399,6 +1524,418 @@ U change_f(uint64_t frm, uint64_t sat, T src, int &fflag)
 		dst.m_set_man(frac_cut + carry);
 		return dst;
 	}
+}
+
+/* Exact magnitude of a finite c_check_f value as a long double. Every format
+ * routed through the narrowing goldens carries at most 24 significand bits, so
+ * widening it introduces no rounding of its own; the OCP narrow formats are
+ * decoded from their bit fields because their storage type is a plain byte
+ * wrapper without an implicit arithmetic conversion. */
+template <typename T, typename U>
+static inline long double fp_mag_wide(c_check_f<T, U> v)
+{
+	if constexpr (is_builtin_fp_v<T>) {
+		return std::fabs(static_cast<long double>(v.m_data.fdata));
+	} else {
+		constexpr int MB = fp_traits<T>::man_bits;
+		constexpr int BIAS = fp_traits<T>::bias;
+		uint64_t ef = v.m_get_exp();
+		uint64_t mf = v.m_get_man();
+		if (fp_traits<T>::has_denorm && ef == 0)
+			return std::ldexp(static_cast<long double>(mf),
+					  1 - BIAS - MB);
+		return std::ldexp(
+			static_cast<long double>(mf) /
+					static_cast<long double>(1ull << MB) +
+				1.0L,
+			static_cast<int>(ef) - BIAS);
+	}
+}
+
+/* IEEE 754-2008 7.5(a) tininess test: round the exact magnitude ax to the
+ * destination precision p AS THOUGH THE EXPONENT RANGE WERE UNBOUNDED and
+ * report whether that intermediate lies strictly inside +/- b^emin. The
+ * delivered destination value must not be used as the criterion: in the binade
+ * just below b^emin the unbounded-exponent grid is twice as fine as the
+ * destination's subnormal grid, so an operation may deliver exactly +/- b^emin
+ * and still be tiny -- 7.5 lists "zero, subnormal, or +/- b emin" among the
+ * results an underflow may deliver. frm is the RISC-V rounding mode (0 RNE,
+ * 1 RTZ, 2 RDN, 3 RUP, 4 RMM, 8 ROD); negative selects the away-from-zero
+ * direction for the directed modes. All arithmetic is exact: the grid scaling
+ * is a power of two and ax keeps the significand it already had. */
+template <typename DstF>
+static inline bool uf_tiny_unbounded(long double ax, uint64_t frm,
+				     bool negative)
+{
+	constexpr int PD = fp_traits<DstF>::man_bits + 1;
+	constexpr int EMIN = 1 - fp_traits<DstF>::bias;
+	const long double n = std::ldexp(1.0L, EMIN);
+
+	if (!(ax > 0.0L) || !std::isfinite(ax) || ax >= n)
+		return false;
+
+	int exp2 = 0;
+	std::frexp(ax, &exp2);
+	/* frexp gives ax = f * 2^exp2 with f in [0.5, 1), so the operand's own
+	 * binade is 2^(exp2-1) and the unbounded-exponent quantum of a p-bit
+	 * significand there is 2^(exp2-PD). */
+	int grid = exp2 - PD;
+	long double q = std::ldexp(ax, -grid);
+	long double qi = std::floor(q);
+	long double frac = q - qi;
+	bool odd = (static_cast<long long>(qi) & 1) != 0;
+	bool up = false;
+
+	switch (frm) {
+	case 0: /* RNE: ties to even */
+		up = (frac > 0.5L) || (frac == 0.5L && odd);
+		break;
+	case 1: /* RTZ: truncate the magnitude */
+		up = false;
+		break;
+	case 2: /* RDN: away from zero on negative operands */
+		up = negative && frac != 0.0L;
+		break;
+	case 3: /* RUP: away from zero on positive operands */
+		up = !negative && frac != 0.0L;
+		break;
+	case 4: /* RMM: ties away from zero */
+		up = (frac >= 0.5L);
+		break;
+	case 8: /* ROD: round down, then force an odd significand */
+		up = (frac != 0.0L) && !odd;
+		break;
+	default:
+		up = false;
+		break;
+	}
+	return std::ldexp(qi + (up ? 1.0L : 0.0L), grid) < n;
+}
+
+/* change_f misses UF whenever the rounded result is tiny and inexact: its
+ * denormal-source branch returns early without UF, and a NORMAL source
+ * underflowing into the destination's denormal range is not flagged either.
+ * IEEE 754 underflow is tininess as defined by 7.5(a) combined with
+ * inexactness, independent of the source class and of the delivered code.
+ * Patch the flag word only (the converted value is unaffected); use for
+ * narrowing converts whose spec lists Underflow among the raised exceptions.
+ * dst is not consulted -- it stays in the signature so that the destination
+ * format is deduced from the argument list. */
+template <typename T, typename U>
+static inline int change_f_flags_uf_patch(T src, U dst, int fflag, uint64_t frm)
+{
+	(void)dst;
+	if (src.m_is_nan() || src.m_is_inf())
+		return fflag;
+	if ((fflag & NX_FLAG) &&
+	    uf_tiny_unbounded<typename U::value_type>(fp_mag_wide(src), frm,
+						      src.m_get_sign() != 0))
+		fflag |= UF_FLAG;
+	return fflag;
+}
+
+/* IEEE flags for rounding an EXACT wide-precision value v into Td once
+ * (fused-op goldens compute v in long double, then round once). v must
+ * already be the exact mathematical result: NaN/Inf classes are handled
+ * by the caller (propagation vs invalid). Flags are derived analytically:
+ * NX iff v is not representable in Td, OF iff |v| exceeds the max finite
+ * magnitude, UF iff the value is tiny under IEEE 754-2008 7.5(a) and
+ * inexact. The host cast follows the iteration
+ * frm for fp32/fp64; fp16 suites keep frm=RNE (host libgcc cast).
+ * absorbed: the wide computation itself lost a nonzero term (e.g. a tiny
+ * product added to a large accumulator exceeds even long double's
+ * precision); the exact value then differs from v, so NX must be raised
+ * even when v casts back equal. */
+template <typename Td, typename Wide>
+static inline uint64_t round_to_flags(Wide v, uint64_t frm,
+				      bool absorbed = false)
+{
+	using FT = typename Td::value_type;
+	if (std::isinf(v))
+		return 0;
+	FT rr = static_cast<FT>(v);
+	bool nx = (static_cast<Wide>(rr) != v) || absorbed;
+	uint64_t f = nx ? NX_FLAG : 0;
+	/* numeric_limits<_Float16> is unspecialized in this toolchain (max()
+	 * returns 0); take the max finite magnitude from the bit model. */
+	Td mx = Td::get_max_normal(0);
+	if (std::fabs(v) > static_cast<Wide>(mx.m_data.fdata))
+		f |= OF_FLAG;
+	/* Tininess follows 7.5(a): round the exact value to the destination
+	 * precision with an unbounded exponent range and compare that
+	 * intermediate with b^emin, so a result delivered as exactly b^emin
+	 * still underflows (see uf_tiny_unbounded).  Judging the delivered
+	 * destination code instead would miss that whole window. */
+	if (nx && uf_tiny_unbounded<FT>(static_cast<long double>(std::fabs(v)),
+					frm, std::signbit(v) != 0))
+		f |= UF_FLAG;
+	return f;
+}
+
+/* Exact fused multiply-add a*b+c rounded ONCE into Td, with IEEE flags.
+ * Pure integer arithmetic (__int128 aligned accumulation + sticky + a single
+ * get_round_carry), so it is independent of the host's libgcc soft-cast quirks
+ * (binary128->fp32 misrounds RMM; _Float16 cast ignores frm and saturates
+ * overflow) and of double-rounding: a wide double fma followed by a narrow
+ * cast can land exactly on a destination subnormal grid point and lose the
+ * underflow flag, whereas the single rounding here keeps tininess-after-
+ * rounding + inexactness.  Intended for the fp16/fp32 fused-op goldens; fp64
+ * keeps the hardware fma.d (already a single rounding).  `flags` receives the
+ * exceptions this element raises (NV/OF/UF/NX); the caller OR-accumulates.
+ * Td is c_check_f<FT,U>. */
+template <typename Td>
+Td fma_exact(Td &a, Td &b, Td &c, uint64_t frm, uint64_t &flags)
+{
+	using FT = typename Td::value_type;
+	using U = typename Td::storage_type;
+	constexpr int MB = fp_traits<FT>::man_bits;
+	constexpr int EB = fp_traits<FT>::exp_bits;
+	constexpr int BIAS = fp_traits<FT>::bias;
+	constexpr int PREC = MB + 1;
+	constexpr int EMIN = 1 - BIAS;
+	constexpr int EMAX = BIAS;
+	flags = 0;
+	Td res{};
+
+	bool an = a.m_is_nan(), bn = b.m_is_nan(), cn = c.m_is_nan();
+	bool ai = a.m_is_inf(), bi = b.m_is_inf(), ci = c.m_is_inf();
+	bool az = a.m_is_zero(), bz = b.m_is_zero(), cz = c.m_is_zero();
+	U sa = a.m_get_sign(), sb = b.m_get_sign(), sc = c.m_get_sign();
+	U sp = sa ^ sb;
+
+	/* Invalid: any sNaN, inf*0, or inf-inf (product inf vs opposite c inf).
+	 * A NaN multiplicand makes the product a NaN, never an infinity, so it
+	 * must not feed the inf-inf test: quiet-NaN propagation raises no
+	 * exception (IEEE 754-2008 6.2), and inf * qNaN + (-inf) is not inf-inf. */
+	bool inf_zero = (ai && bz) || (bi && az);
+	bool prod_inf = (ai || bi) && !inf_zero && !an && !bn;
+	bool inf_inf = prod_inf && ci && (sc != sp);
+	bool invalid = a.m_is_snan() || b.m_is_snan() || c.m_is_snan() ||
+		       inf_zero || inf_inf;
+	if (an || bn || cn || invalid) {
+		if (invalid)
+			flags |= NV_FLAG;
+		return Td::get_cnan(0);
+	}
+	if (prod_inf) {
+		/* exact infinity, no overflow flag */
+		return Td::get_inf(sp);
+	}
+	if (ci) {
+		return Td::get_inf(sc);
+	}
+	if (az || bz) {
+		/* product is zero: result is c verbatim, or a signed zero */
+		if (!cz)
+			return c;
+		U zs = (frm == 2) ? (sp | sc) : (sp & sc);
+		return Td::get_zero(zs);
+	}
+
+	/* decode finite nonzero operands: |x| = sig * 2^exp */
+	auto decode = [](Td &x, U &sig, int &exp) {
+		U e = x.m_get_exp(), m = x.m_get_man();
+		if (e == 0) {
+			sig = m;
+			exp = EMIN - MB;
+		} else {
+			sig = (U(1) << MB) | m;
+			exp = (int)e - BIAS - MB;
+		}
+	};
+	U ma, mb, mc;
+	int ea, eb, ec;
+	decode(a, ma, ea);
+	decode(b, mb, eb);
+	decode(c, mc, ec);
+
+	unsigned __int128 mp = (unsigned __int128)ma * mb;
+	int ep = ea + eb;
+	int d = ep - ec;
+	/* guard bits kept below the dominant significand for rounding */
+	constexpr int G = PREC + 2;
+	/* largest left-shift of the product that still fits unsigned __int128 */
+	constexpr int LIM = 126 - 2 * PREC;
+
+	unsigned __int128 M;
+	int base;
+	bool sticky = false;
+	int rsign;
+	if (mc == 0) {
+		/* c is zero: the result is just the rounded product */
+		M = mp;
+		base = ep;
+		rsign = sp;
+	} else if (d >= -LIM && d <= LIM) {
+		/* exact alignment, no sticky; handles cancellation precisely */
+		__int128 P, C;
+		if (d >= 0) {
+			P = (__int128)(mp << d);
+			C = (__int128)mc;
+			base = ec;
+		} else {
+			P = (__int128)mp;
+			C = ((__int128)mc) << (-d);
+			base = ep;
+		}
+		__int128 sum = (sp ? -P : P) + (sc ? -C : C);
+		if (sum == 0) {
+			U zs = (frm == 2) ? (sp | sc) : (sp & sc);
+			return Td::get_zero(zs);
+		}
+		rsign = (sum < 0) ? 1 : 0;
+		M = (unsigned __int128)(sum < 0 ? -sum : sum);
+	} else {
+		/* one term far below the other: it only perturbs the sticky bit.
+		 * No cancellation is possible here (magnitudes differ by >2^LIM). */
+		bool prod_dom = (d > 0);
+		unsigned __int128 mhi = prod_dom ? mp : (unsigned __int128)mc;
+		unsigned __int128 mlo = prod_dom ? (unsigned __int128)mc : mp;
+		U shi = prod_dom ? sp : sc;
+		U slo = prod_dom ? sc : sp;
+		int ehi = prod_dom ? ep : ec;
+		M = mhi << G;
+		base = ehi - G;
+		rsign = shi;
+		if (mlo != 0) {
+			if (slo == shi) {
+				sticky = true;
+			} else {
+				M -= 1;
+				sticky = true;
+			}
+		}
+	}
+
+	/* round magnitude M * 2^base (plus sticky below base) once into Td */
+	int msb = 0;
+	{
+		unsigned __int128 t = M;
+		while (t > 1) {
+			t >>= 1;
+			msb++;
+		}
+	}
+	int E = base + msb; /* exponent of the leading bit */
+	int lsb_exp = (E >= EMIN) ? (E - MB) : (EMIN - MB);
+	int shift = lsb_exp - base;
+	unsigned __int128 sig;
+	uint64_t g, rs;
+	if (shift <= 0) {
+		sig = M << (-shift);
+		g = 0;
+		rs = sticky ? 1 : 0;
+	} else {
+		sig = M >> shift;
+		g = (unsigned __int128)(M >> (shift - 1)) & 1;
+		unsigned __int128 low =
+			(shift >= 2) ?
+				(M &
+				 (((unsigned __int128)1 << (shift - 1)) - 1)) :
+				0;
+		rs = (low != 0 || sticky) ? 1 : 0;
+	}
+	uint64_t lsb = (uint64_t)(sig & 1);
+	uint64_t carry = get_round_carry<uint64_t>(frm, rsign, lsb, g, rs);
+	uint64_t nx = (g | rs) ? NX_FLAG : 0;
+	unsigned __int128 sig2 = sig + carry;
+	/* normalize a rounding carry out of the significand */
+	while (sig2 >= ((unsigned __int128)1 << PREC)) {
+		sig2 >>= 1;
+		lsb_exp++;
+	}
+	int msb2 = 0;
+	{
+		unsigned __int128 t = sig2;
+		while (t > 1) {
+			t >>= 1;
+			msb2++;
+		}
+	}
+	int E2 = lsb_exp + msb2;
+	/* IEEE 754-2008 7.5(a): tininess is judged on the exact value rounded to
+	 * the destination precision with an UNBOUNDED exponent range, not on the
+	 * delivered code (norm:ieee_std_tininess).  Below EMIN the delivered
+	 * rounding uses the coarser subnormal grid, which can carry a tiny exact
+	 * result up to exactly b^emin; the unbounded grid keeps it below b^emin,
+	 * so that whole window still underflows.  Above EMIN both grids coincide
+	 * and E2 already is the unbounded exponent. */
+	bool tiny_unbounded = false;
+	if (E < EMIN) {
+		int lsb_u = E - MB;
+		int shu = lsb_u - base;
+		unsigned __int128 su;
+		uint64_t gu, rsu;
+		if (shu <= 0) {
+			su = M << (-shu);
+			gu = 0;
+			rsu = sticky ? 1 : 0;
+		} else {
+			su = M >> shu;
+			gu = (unsigned __int128)(M >> (shu - 1)) & 1;
+			unsigned __int128 lowu =
+				(shu >= 2) ?
+					(M &
+					 (((unsigned __int128)1 << (shu - 1)) -
+					  1)) :
+					0;
+			rsu = (lowu != 0 || sticky) ? 1 : 0;
+		}
+		uint64_t cu = get_round_carry<uint64_t>(
+			frm, rsign, (uint64_t)(su & 1), gu, rsu);
+		unsigned __int128 s2u = su + cu;
+		while (s2u >= ((unsigned __int128)1 << PREC)) {
+			s2u >>= 1;
+			lsb_u++;
+		}
+		int msb_u = 0;
+		{
+			unsigned __int128 t = s2u;
+			while (t > 1) {
+				t >>= 1;
+				msb_u++;
+			}
+		}
+		tiny_unbounded = (s2u == 0) || (lsb_u + msb_u < EMIN);
+	}
+	if (sig2 == 0) {
+		flags |= nx;
+		if (nx)
+			flags |= UF_FLAG; /* tiny (zero) + inexact */
+		return Td::get_zero(rsign);
+	}
+	if (E2 > EMAX) {
+		flags |= OF_FLAG | NX_FLAG;
+		/* overflow result depends on the rounding direction */
+		if (frm == 1)
+			return Td::get_max_normal(rsign);
+		if (frm == 2)
+			return rsign ? Td::get_inf(1) : Td::get_max_normal(0);
+		if (frm == 3)
+			return rsign ? Td::get_max_normal(1) : Td::get_inf(0);
+		return Td::get_inf(rsign); /* RNE / RMM */
+	}
+	if (E2 >= EMIN) {
+		/* normal: significand has PREC bits, drop the implicit lead */
+		U man = (U)(sig2 - ((unsigned __int128)1 << MB));
+		res.m_set_sign(rsign);
+		res.m_set_exp((U)(E2 + BIAS));
+		res.m_set_man(man);
+		flags |= nx;
+		if (nx && tiny_unbounded)
+			flags |=
+				UF_FLAG; /* delivered normal, still tiny unbounded */
+	} else {
+		/* subnormal: grid LSB at EMIN-MB, sig2 already aligned there */
+		U man = (U)sig2;
+		res.m_set_sign(rsign);
+		res.m_set_exp(0);
+		res.m_set_man(man);
+		flags |= nx;
+		if (nx)
+			flags |= UF_FLAG; /* tiny (subnormal) + inexact */
+	}
+	return res;
 }
 
 namespace std
@@ -1501,153 +2038,6 @@ template <typename T, typename U> struct numeric_limits<c_check_f<T, U> > {
 		fp_traits<T>::has_denorm ? denorm_present : denorm_absent;
 	static constexpr bool has_denorm_loss = false;
 };
-}
-
-void *addr_placeholder[10000];
-int addr_top = 0;
-template <typename T>
-void load_float(std::vector<uint32_t> &insts, void *addr, uint64_t reg)
-{
-	int width = 0;
-	for (int tmp = sizeof(typename T::storage_type); tmp != 1;
-	     tmp = tmp / 2, width++)
-		;
-	addr_placeholder[addr_top++] = addr;
-	uint64_t ptr = (uint64_t)(&(addr_placeholder[addr_top - 1]));
-	load_reg(insts, ptr, 28);
-	uint32_t inst = (0 << 20) + (28 << 15) + (width << 12) + (reg << 7) +
-			(0b0000111);
-	insts.push_back(inst);
-}
-
-template <typename T>
-void store_float(std::vector<uint32_t> &insts, void *addr, uint64_t reg)
-{
-	int width = 0;
-	for (int tmp = sizeof(typename T::storage_type); tmp != 1;
-	     tmp = tmp / 2, width++)
-		;
-	addr_placeholder[addr_top++] = addr;
-	uint64_t ptr = (uint64_t)(&(addr_placeholder[addr_top - 1]));
-	load_reg(insts, ptr, 28);
-	uint32_t inst = (0 << 25) + (reg << 20) + (28 << 15) + (width << 12) +
-			(0 << 7) + (0b0100111);
-	insts.push_back(inst);
-}
-
-/* Load a single floating-point register value from test data into the target
- * register by generating load_float instructions. Converts common format to
- * typed buffer and loads the memory address into the register. */
-template <typename T>
-void load_single_float(std::vector<uint32_t> &insts, c_data &cur_data,
-		       const std::string &reg_name)
-{
-	if (cur_data.map_reg_index.find(reg_name) ==
-	    cur_data.map_reg_index.end()) {
-		INFO << "load multi float:" << reg_name
-		     << " not found in data\n";
-		return;
-	}
-
-	int vd = cur_data.map_reg_index[reg_name];
-	cur_data.map_reg_typed_value[reg_name] = c_data::process_from_common<T>(
-		cur_data.map_reg_value[reg_name]);
-
-	void *data = cur_data.map_reg_typed_value[reg_name].get();
-
-	/* Record float load for baremetal generation */
-	if (global_baremetal_gen.is_enabled()) {
-		global_baremetal_gen.record_float_load(
-			vd, data, sizeof(typename T::storage_type));
-	}
-
-	load_float<T>(insts, data, vd);
-}
-
-/* Recursively load multiple floating-point registers from test data.
- * Each type in the template parameter pack corresponds to one register. */
-template <typename T, typename... Rest>
-void load_multi_float(std::vector<uint32_t> &insts, c_data &cur_data,
-		      std::vector<std::string> reg_names)
-{
-	load_single_float<T>(insts, cur_data, *reg_names.begin());
-
-	auto reg_names_rest = std::vector<std::string>(reg_names.begin() + 1,
-						       reg_names.end());
-
-	if constexpr (sizeof...(Rest) > 0) {
-		load_multi_float<Rest...>(insts, cur_data, reg_names_rest);
-	}
-}
-
-/* Save a single floating-point register's value before instruction execution by
- * generating store_float instructions into a zero-initialized buffer. */
-template <typename T>
-void store_single_preinst_float(std::vector<uint32_t> &insts, c_data &cur_data,
-				const std::string &reg_name)
-{
-	if (cur_data.map_reg_index.find(reg_name) ==
-	    cur_data.map_reg_index.end()) {
-		INFO << __func__ << " : " << reg_name << " not found in data\n";
-		return;
-	}
-
-	int vd = cur_data.map_reg_index[reg_name];
-	cur_data.map_preinst_typed_value[reg_name] = make_zero_buffer<T>(1);
-
-	void *data = cur_data.map_preinst_typed_value[reg_name].get();
-	store_float<T>(insts, data, vd);
-}
-
-/* Recursively save multiple floating-point registers' pre-instruction values. */
-template <typename T, typename... Rest>
-void store_multi_preinst_float(std::vector<uint32_t> &insts, c_data &cur_data,
-			       std::vector<std::string> reg_names)
-{
-	store_single_preinst_float<T>(insts, cur_data, *reg_names.begin());
-
-	auto reg_names_rest = std::vector<std::string>(reg_names.begin() + 1,
-						       reg_names.end());
-
-	if constexpr (sizeof...(Rest) > 0) {
-		store_multi_preinst_float<Rest...>(insts, cur_data,
-						   reg_names_rest);
-	}
-}
-
-/* Save a single floating-point register's value after instruction execution by
- * generating store_float instructions into a zero-initialized buffer. */
-template <typename T>
-void store_single_afterinst_float(std::vector<uint32_t> &insts,
-				  c_data &cur_data, const std::string &reg_name)
-{
-	if (cur_data.map_reg_index.find(reg_name) ==
-	    cur_data.map_reg_index.end()) {
-		INFO << __func__ << " : " << reg_name << " not found in data\n";
-		return;
-	}
-
-	int vd = cur_data.map_reg_index[reg_name];
-	cur_data.map_afterinst_typed_value[reg_name] = make_zero_buffer<T>(1);
-
-	void *data = cur_data.map_afterinst_typed_value[reg_name].get();
-	store_float<T>(insts, data, vd);
-}
-
-/* Recursively save multiple floating-point registers' post-instruction values. */
-template <typename T, typename... Rest>
-void store_multi_afterinst_float(std::vector<uint32_t> &insts, c_data &cur_data,
-				 std::vector<std::string> reg_names)
-{
-	store_single_afterinst_float<T>(insts, cur_data, *reg_names.begin());
-
-	auto reg_names_rest = std::vector<std::string>(reg_names.begin() + 1,
-						       reg_names.end());
-
-	if constexpr (sizeof...(Rest) > 0) {
-		store_multi_afterinst_float<Rest...>(insts, cur_data,
-						     reg_names_rest);
-	}
 }
 
 /* Pack typed data into a compact bit-packed buffer with O(vl) complexity.
@@ -1753,5 +2143,4 @@ void compact_unpack_from_storage(const void *storage_data, uint64_t len,
 			static_cast<typename T::storage_type>(val);
 	}
 }
-
 #endif

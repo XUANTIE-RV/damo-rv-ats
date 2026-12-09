@@ -32,7 +32,23 @@
 
 #include "../thirdparty/json.hpp"
 #include "../thirdparty/argparse.hpp"
+
+/* The baremetal artifact generator (baremetal_gen.h) is vector-centric: it emits
+ * a "zero all vector registers" + vsetvli/vxrm prologue and records the golden
+ * result as a *vector* register that the baremetal side reads back with vse8.v.
+ * Only layers that can produce such an artifact include the generator and opt in
+ * by defining DAMO_BAREMETAL_GEN before including this header (vector_common.h
+ * does).  Every other layer has no channel for a GPR or other non-vector
+ * destination and must reject --baremetal at its init entry instead.  The
+ * baremetal_mode flag itself always exists, so the option is parsed uniformly
+ * and the rejection stays explicit. */
+#ifndef DAMO_BAREMETAL_GEN
+#define DAMO_BAREMETAL_GEN 0
+#endif
+
+#if DAMO_BAREMETAL_GEN
 #include "baremetal_gen.h"
+#endif
 
 using json = nlohmann::json;
 
@@ -85,13 +101,57 @@ bool set_log_level(const std::string &level)
 #define _LOG_HEADER(level_stream, level_name) \
 	level_stream << "[" #level_name "] " << std::flush
 
-#define _ERROR_HEADER()                                               \
-	std::cerr << "[ERROR] " << __FILE__ << ":" << __LINE__ << " " \
-		  << std::flush
+/* Failure counter behind ERROR: every ERROR emission is a test failure, and
+ * end_program() turns a non-zero total into exit(1). Wrappers that report
+ * failures outside ERROR (e.g. a harness self-check that counts them through
+ * its own printf-based summary)
+ * fold their count in via add_framework_failures(). Test-case mains all
+ * `return 0` unconditionally and every Makefile judges pass/fail by exit code,
+ * so this counter is what makes an error actually fail the run. */
+uint64_t global_error_cnt = 0;
+
+/* Sink for an ERROR message when the log level is below LOG_ERROR
+ * (--log-level NONE): the text is dropped but the failure is still counted, so
+ * silencing the log can never hide a failing run. */
+std::ostream &error_sink()
+{
+	static std::ostringstream sink;
+	sink.str("");
+	sink.clear();
+	return sink;
+}
+
+std::ostream &error_stream(const char *file, int line)
+{
+	global_error_cnt++;
+	if (get_log_level() >= LOG_ERROR) {
+		/* Force decimal for the prefix, then put the caller's flags back.
+		 * A std::hex left set by an earlier message - this header, a category
+		 * layer, or a test case - would otherwise make __LINE__ print in hex,
+		 * so "framework.h:432" shows up as "framework.h:1b0" and sends whoever
+		 * debugs it to a line that does not exist.  Restoring the saved flags
+		 * keeps the message payload formatting exactly as the caller wrote it. */
+		std::ios_base::fmtflags saved = std::cerr.flags();
+		std::cerr << std::dec << "[ERROR] " << file << ":" << line
+			  << " " << std::flush;
+		std::cerr.flags(saved);
+		return std::cerr;
+	}
+	return error_sink();
+}
+
+/* Fold a wrapper-owned failure count into the process verdict. */
+void add_framework_failures(uint64_t n)
+{
+	global_error_cnt += n;
+}
 
 #define IF_LOG_LEVEL_ENABLED(level_value) if (get_log_level() >= (level_value))
 
-#define ERROR IF_LOG_LEVEL_ENABLED(LOG_ERROR) _ERROR_HEADER()
+/* NOTE: ERROR is a function call (not an `if`), so `if (x) ERROR << ...; else
+ * ...;` no longer has a dangling-else hazard, and the failure is counted even
+ * when the message itself is suppressed by the log level. */
+#define ERROR error_stream(__FILE__, __LINE__)
 #define WARN IF_LOG_LEVEL_ENABLED(LOG_WARN) _LOG_HEADER(std::cout, WARN)
 #define INFO IF_LOG_LEVEL_ENABLED(LOG_INFO) _LOG_HEADER(std::cout, INFO)
 #define DETAIL IF_LOG_LEVEL_ENABLED(LOG_DETAIL) _LOG_HEADER(std::cout, DETAIL)
@@ -131,7 +191,23 @@ bool set_log_level(const std::string &level)
 
 #define get_bit(x, num) ((x & (1ull << (num))) >> (num))
 
-#define mask_bits(num) ((~(1ULL << (num + 1))) + (1ULL << (num + 2)))
+/* Low n bits of an unsigned type.  Shifting a 1 by the full width of the type
+ * is undefined, and at runtime the shift count is taken modulo the width, so a
+ * full-width mask used to collapse to 0 on builds that emitted the shift while
+ * builds that folded it away gave all-ones: the same source produced two
+ * different answers depending on compiler and optimisation level.  Saturate
+ * instead, and keep the result a compile-time constant whenever n is one. */
+template <typename U> constexpr U low_mask(int n)
+{
+	if (n <= 0)
+		return 0;
+	if (n >= (int)(sizeof(U) * 8))
+		return static_cast<U>(~static_cast<U>(0));
+	return (U)(((U)1 << n) - (U)1);
+}
+
+/* Mask of bits [num:0], well defined for every num. */
+#define mask_bits(num) (low_mask<uint64_t>((num) + 1))
 
 #define get_bits_range(x, i, j) (((x) >> (j)) & (mask_bits((i) - (j))))
 
@@ -143,6 +219,9 @@ inline bool starts_with(const std::string &str, const std::string &prefix)
 }
 
 struct c_cfg;
+/* How many iterations the legality model judged illegal.  Bumped exactly once
+ * per iteration by print_illegal_status(), which every test case's
+ * check_illegal() calls, and reported by end_program(). */
 uint64_t illegal_counter;
 
 namespace nlohmann
@@ -156,7 +235,14 @@ template <> struct adl_serializer<c_cfg> {
 struct c_cfg {
 	std::map<std::string, uint64_t> CSR;
 	std::map<std::string, std::vector<uint64_t> > DATA;
-	std::uint32_t INST;
+	/* 32-bit instruction word (damo's default).  Extensions whose words are
+	 * wider carry the full word in INST64 below and leave this at 0. */
+	std::uint32_t INST = 0;
+	/* Full instruction word, for encodings wider than 32 bits: such a layer
+	 * carries the complete word here and leaves INST above at 0.  Serialized
+	 * only when non-zero, so test sets that never set it keep byte-identical
+	 * .data artifacts. */
+	uint64_t INST64 = 0;
 	std::string DESC;
 
 	/* Deserialize a c_cfg instance from a JSON object.
@@ -190,6 +276,11 @@ struct c_cfg {
 			cfg.INST = parse_value(j["INST"].get<std::string>());
 		}
 
+		if (j.contains("INST64")) {
+			cfg.INST64 =
+				parse_value(j["INST64"].get<std::string>());
+		}
+
 		if (j.contains("DESC")) {
 			cfg.DESC = j["DESC"].get<std::string>();
 		}
@@ -220,6 +311,9 @@ struct c_cfg {
 		j["DATA"] = data_obj;
 
 		j["INST"] = fmt_hex(cfg.INST);
+
+		if (cfg.INST64)
+			j["INST64"] = fmt_hex(cfg.INST64);
 
 		j["DESC"] = cfg.DESC;
 
@@ -307,26 +401,6 @@ inline void adl_serializer<c_cfg>::to_json(json &j, const c_cfg &cfg)
 
 enum class RegClass { NotReg, Vector, Float, Int, Csr };
 
-/* Classify a register name into its register class (Vector/Float/Int/Csr)
- * based on the name prefix: 'v' for Vector, 'f' for Float, 'x'/'rs'/'rd' for Int. */
-RegClass classify_register(const std::string &name)
-{
-	if (starts_with(name, "v")) {
-		return RegClass::Vector;
-	}
-
-	if (starts_with(name, "f")) {
-		return RegClass::Float;
-	}
-
-	if (starts_with(name, "x") || starts_with(name, "rs") ||
-	    starts_with(name, "rd")) {
-		return RegClass::Int;
-	}
-
-	return RegClass::NotReg;
-}
-
 struct InstField {
 	int front_pos;
 	int rear_pos;
@@ -372,7 +446,7 @@ void signal_handler(int signal_number, siginfo_t *si, void *uc)
 	unsigned long pc = ((ucontext_t *)uc)->uc_mcontext.__gregs[0];
 	uint32_t inst = *(uint32_t *)pc;
 	INFO << "Illegal instruction detected at PC 0x" << std::hex << pc
-	     << ", encoding 0x" << inst << std::endl;
+	     << ", encoding 0x" << inst << std::dec << std::endl;
 
 	if (global_flag_ptr && !global_flag_ptr->illegal) {
 		ERROR << "Unexpected illegal instruction signal\n";
@@ -416,8 +490,19 @@ unsigned long seed = 0;
 bool record_mode = false;
 bool early_stop = false;
 bool baremetal_mode = false;
-float illegal_percent = -1;
-int max_retry = 10;
+/* Vector register file initialization mode (--vreg-init): zero|ones|none. */
+std::string vreg_init_mode = "zero";
+/* Vector start-index generation policy, fixed at compile time by
+ * VSTART_MODE_DEFAULT: "random" (default) draws vstart over [0, VLMAX-1] in
+ * m_rand(); "zero" pins vstart=0.  Pinning focuses stimulus on the legal
+ * execution path for implementations that trap on non-zero vstart (permitted
+ * by SPEC norm:vstart_vtype_dep); loads/stores accept non-zero vstart and keep
+ * "random".  A test set bakes in its default via CXXFLAGS (vector.int /
+ * vector.float define VSTART_MODE_DEFAULT to "zero"). */
+#ifndef VSTART_MODE_DEFAULT
+#define VSTART_MODE_DEFAULT "random"
+#endif
+std::string vstart_mode = VSTART_MODE_DEFAULT;
 
 argparse::ArgumentParser parser("damo-rv-ats");
 std::mt19937_64 global_rng;
@@ -466,14 +551,6 @@ void init_program(int argc, char *argv[])
 		.help("Record execution trace into data file")
 		.default_value(false)
 		.implicit_value(true);
-	parser.add_argument("--illegal-percent")
-		.help("Random Percentage of illegal instructions,range[0,1]")
-		.default_value(-1.0f)
-		.scan<'f', float>();
-	parser.add_argument("--max-retry")
-		.help("Maximum number of retries for illegal instructions")
-		.default_value(10)
-		.scan<'i', int>();
 	parser.add_argument("--data")
 		.help("Switch to Fixed mode (default is Fuzzing mode). Read instruction form data file")
 		.default_value(false)
@@ -482,6 +559,18 @@ void init_program(int argc, char *argv[])
 		.help("Generate baremetal assembly code (.baremetal.S and .baremetal.ld) alongside data file")
 		.default_value(false)
 		.implicit_value(true);
+	parser.add_argument("--vreg-init")
+		.default_value(std::string("zero"))
+		.help("Vector register file init: zero (all-0), ones (all-1), none (skip)")
+		.action([](const std::string &value) {
+			if (value != "zero" && value != "ones" &&
+			    value != "none") {
+				std::cerr << "Invalid --vreg-init: " << value
+					  << " (use zero|ones|none)\n";
+				std::exit(1);
+			}
+			return value;
+		});
 
 	try {
 		parser.parse_args(argc, argv);
@@ -495,15 +584,16 @@ void init_program(int argc, char *argv[])
 	seed = parser.get<unsigned long>("--seed");
 	record_mode = parser.get<bool>("--record");
 	early_stop = parser.get<bool>("--early-stop");
-	illegal_percent = parser.get<float>("--illegal-percent");
-	max_retry = parser.get<int>("--max-retry");
 	random_mode = !parser.get<bool>("--data");
 	baremetal_mode = parser.get<bool>("--baremetal");
+	vreg_init_mode = parser.get<std::string>("--vreg-init");
 
 	INFO << "Random mode: " << random_mode << std::endl;
 	INFO << "Number of iterations: " << run_times << std::endl;
 	INFO << "Record mode: " << record_mode << std::endl;
 	INFO << "Early stop: " << early_stop << std::endl;
+	INFO << "Vreg init mode: " << vreg_init_mode << std::endl;
+	INFO << "Vstart mode: " << vstart_mode << std::endl;
 
 	seed = seed ? seed : std::random_device{}();
 	INFO << "Random seed: " << seed << std::endl;
@@ -527,13 +617,16 @@ void init_program(int argc, char *argv[])
 		     << " cases)" << std::endl;
 	}
 
-	/* Initialize baremetal generator */
+	/* Initialize baremetal generator (vector-pattern layers only; see the
+	 * DAMO_BAREMETAL_GEN note above - every other layer rejects the flag). */
+#if DAMO_BAREMETAL_GEN
 	if (baremetal_mode) {
 		global_baremetal_gen.set_enabled(true);
 		global_baremetal_gen.set_test_name(filename);
 		/* Baremetal mode implies record mode */
 		record_mode = true;
 	}
+#endif
 
 	set_signal_handler();
 }
@@ -609,14 +702,16 @@ uint32_t get_inst(const std::vector<InstField> &fields)
 			   f.reg_class == RegClass::Float ||
 			   f.reg_class == RegClass::Csr) {
 			uint64_t bits = f.width();
-			val = get_rand_bound<uint64_t>() % ((1ull << bits));
+			val = get_rand_bound<uint64_t>() &
+			      low_mask<uint64_t>(bits);
 		} else if (f.reg_class == RegClass::Int) {
 			val = get_rand_bound<uint64_t>(
 				8,
 				27); //x0-x4 is reserved for special registers
 		} else {
 			uint64_t bits = f.width();
-			val = get_rand_bound<uint64_t>() % ((1ull << bits));
+			val = get_rand_bound<uint64_t>() &
+			      low_mask<uint64_t>(bits);
 		}
 		inst |= static_cast<uint32_t>(val << f.rear_pos);
 
@@ -646,42 +741,53 @@ uint32_t get_inst(const std::vector<InstField> &fields)
 		inst = 0x0001U | (0x0001U << 16);
 	}
 
-	INFO << "- Instruction : 0x" << std::hex << inst << std::endl;
+	INFO << "- Instruction : 0x" << std::hex << inst << std::dec
+	     << std::endl;
 	return inst;
 }
 
 /* Finalize the test program: print summary statistics (illegal count, iterations),
- * save recorded data to JSON file if in record mode, and close data file. */
+ * save recorded data to JSON file if in record mode, close the data file, and
+ * enforce the process exit code from the global ERROR count.
+ *
+ * This is the single choke point every test-case main() passes through, and those
+ * mains all `return 0` afterwards, so a run that reported any ERROR has to be
+ * terminated with a non-zero code here -- otherwise the Makefile / summarize.sh
+ * pass-fail accounting silently counts a failing case as passed. */
 void end_program(int it)
 {
+	/* Keep this line byte-identical to the historical format: the remote
+	 * runner's summarize.sh greps "expect illegal: N" / "iterations: N" out
+	 * of it, and its anomaly scan matches any line containing "error". */
 	std::cout << "Finalizing program (expect illegal: " << illegal_counter
-		  << ", iterations: " << it << ") ..." << std::endl;
+		  << ", iterations: " << it << ", "
+		  << (100 * illegal_counter / (uint64_t)it) << "% ) ..."
+		  << std::endl;
+
 	if (random_mode && record_mode) {
 		c_cfg::to_json_file(datafile, global_cfg);
 	}
+#if DAMO_BAREMETAL_GEN
 	if (baremetal_mode) {
 		global_baremetal_gen.generate(filename);
 	}
+#endif
 	dataFile.close();
+
+	if (global_error_cnt) {
+		/* Plain cerr, not ERROR: the verdict line must not inflate the
+		 * count it is reporting. Flush everything first so the captured
+		 * log stays complete even though we terminate here. */
+		std::cerr << "[ERROR] run FAILED: " << global_error_cnt
+			  << " error(s) detected" << std::endl;
+		std::cout.flush();
+		std::cerr.flush();
+		std::fflush(nullptr);
+		std::exit(1);
+	}
 }
 
 using SafeVoidPtr = std::shared_ptr<void>;
-/* Create an aligned memory buffer from a vector, with at least 16-byte alignment.
- * Returns a shared_ptr with a custom deleter for safe automatic deallocation. */
-template <typename T> SafeVoidPtr make_aligned_array(const std::vector<T> &data)
-{
-	if (data.empty())
-		return nullptr;
-
-	size_t bytes = data.size() * sizeof(T);
-
-	void *raw = malloc(bytes);
-	if (!raw)
-		throw std::bad_alloc();
-	std::memcpy(raw, data.data(), bytes);
-
-	return SafeVoidPtr(raw, [](void *p) { std::free(p); });
-}
 /* Allocate a zero-initialized aligned buffer for 'count' elements of type T.
  * Returns a shared_ptr with a custom deleter for safe automatic deallocation. */
 template <typename T> SafeVoidPtr make_zero_buffer(size_t count)
@@ -952,8 +1058,15 @@ int check_single_error(c_data &cur_data, std::string reg_name, uint64_t len)
 		    cur_data.map_afterinst_typed_value.end() ||
 	    cur_data.map_selfcheck_typed_value.find(reg_name) ==
 		    cur_data.map_selfcheck_typed_value.end()) {
-		INFO << "check_single_error: " << reg_name
-		     << " not found in afterinst or selfcheck data\n";
+		/* This is a harness error, not an informational skip: the caller
+		* asked to verify a register that has no after-instruction or no
+		* golden data, so the assertion never ran. Reported through ERROR
+		* (it used to be INFO) so it is counted into the exit code --
+		* otherwise a misspelled key, or a key colliding with an
+		* instruction-field name, silently turns the check into a no-op
+		* and the case still exits 0. */
+		ERROR << "check_single_error: " << reg_name
+		      << " not found in afterinst or selfcheck data\n";
 		return 1;
 	}
 
@@ -966,6 +1079,7 @@ int check_single_error(c_data &cur_data, std::string reg_name, uint64_t len)
 			cur_data.map_selfcheck_typed_value[reg_name], len);
 
 	/* Record selfcheck result for baremetal verification. */
+#if DAMO_BAREMETAL_GEN
 	if (global_baremetal_gen.is_enabled()) {
 		void *data = cur_data.map_selfcheck_typed_value[reg_name].get();
 		size_t data_size = sizeof(T) * len;
@@ -983,6 +1097,7 @@ int check_single_error(c_data &cur_data, std::string reg_name, uint64_t len)
 				data, data_size);
 		}
 	}
+#endif
 
 	int has_error = 0;
 	int is_error = 0;
@@ -1326,17 +1441,41 @@ void load_single_int(std::vector<uint32_t> &insts, c_data &cur_data,
 	}
 
 	int vd = cur_data.map_reg_index[reg_name];
+
+	/* The register index came from DESC, so this register is an operand of
+	 * the instruction and its value has to be in DATA.  An absent or empty
+	 * entry means the data file was generated without that key:
+	 * process_from_common() returns nullptr on empty input, load_reg() would
+	 * then encode address 0 and the replay would die on an opaque SIGSEGV
+	 * (and the baremetal path below would dereference the null pointer on the
+	 * host).  Count it as an error - the run exits non-zero, so a starved
+	 * operand can never pass as green - and load a single zero element to
+	 * keep the iteration structurally valid, so the diagnosis is not buried
+	 * under cascading self-check mismatches. */
+	auto value_it = cur_data.map_reg_value.find(reg_name);
+	if (value_it == cur_data.map_reg_value.end() ||
+	    value_it->second.empty()) {
+		ERROR << "load_single_int: no DATA value for \"" << reg_name
+		      << "\" (x" << vd
+		      << " is an operand of this instruction); the data file is "
+			 "missing that key"
+		      << std::endl;
+		cur_data.map_reg_value[reg_name] = { 0 };
+	}
+
 	cur_data.map_reg_typed_value[reg_name] = c_data::process_from_common<T>(
 		cur_data.map_reg_value[reg_name]);
 
 	void *data = cur_data.map_reg_typed_value[reg_name].get();
 
 	/* Record scalar load for baremetal generation */
+#if DAMO_BAREMETAL_GEN
 	if (global_baremetal_gen.is_enabled()) {
 		T val = *static_cast<T *>(data);
 		global_baremetal_gen.record_scalar_load(
 			vd, static_cast<uint64_t>(val));
 	}
+#endif
 
 	load_reg(insts, (uintptr_t)data, vd);
 }
@@ -1427,8 +1566,26 @@ void store_multi_afterinst_int(std::vector<uint32_t> &insts, c_data &cur_data,
 	}
 }
 
+/* --- JIT scratch placeholder pools ----------------------------------------
+ * Anything a generated stream has to see before it runs - a CSR write value, a
+ * 64-bit address, a row stride, a CSR read-back slot - is parked in one of
+ * these pools so it outlives run_instruction(), with the matching _top index as
+ * the allocation cursor.  They are base-layer resources shared by every datapath
+ * (the vector layer owns one more pool, vl_placeholder, which stays there
+ * because only vsetvli consumes it).  Every round must release its slots,
+ * otherwise the indices walk past the array: each layer's reset_*() entry point
+ * is a thin wrapper around reset_placeholders(). */
 uint64_t val_placeholder[10000];
 int val_top = 0;
+void *addr_placeholder[10000];
+int addr_top = 0;
+
+/* Release every base-layer slot taken so far. */
+void reset_placeholders()
+{
+	val_top = 0;
+	addr_top = 0;
+}
 /* Generate a CSRRS instruction to read a CSR value into memory.
  * Emits csrrs x28, csr, x0 (read CSR into x28 without modifying it),
  * then stores x28 into val_placeholder via store_reg.
