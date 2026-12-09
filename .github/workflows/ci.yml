@@ -1,0 +1,180 @@
+# RISC-V unprivileged extension test framework CI
+#
+# Builds and runs the three standard RVV suites under QEMU user mode, doing
+# exactly what a developer does locally:
+#
+#     cd <suite> && make clean && make -j && make qemu
+#
+# 'make qemu' prints a per-suite "total / passed / failed" summary and exits
+# non-zero as soon as a case mismatches its SPEC-derived golden model, so a
+# green job means every case of that suite passed.
+#
+# Open-source tooling only - no Sail / Spike / Whisper:
+#   * GNU toolchain: pre-built riscv64-unknown-linux-gnu-* GCC (glibc) from the
+#     riscv-collab/riscv-gnu-toolchain releases, i.e. the CROSS_COMPILE
+#     default of every suite Makefile, no override needed;
+#   * QEMU: built from the upstream release tarball, linux-user target only.
+#     QEMU user mode selects its 'max' CPU model for RISC-V binaries, so RVV
+#     1.0 with VLEN=128 is available without any -cpu flag.
+# Both trees are produced once by setup-tools and restored from cache below.
+
+name: CI
+
+on:
+  # Any pull request (opened / synchronize / reopened).
+  pull_request:
+  # Post-merge: a merge into the default branch produces a push.
+  push:
+    branches: [master, main]
+  # Re-run a suite on demand, e.g. to reproduce an intermittent failure.
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Bump this to force-invalidate every cached tool tree (e.g. poisoned cache).
+env:
+  CACHE_VERSION: "v1"
+
+jobs:
+  # --------------------------------------------------------------------
+  # Download the GNU toolchain and build QEMU exactly once.  Keeping both
+  # in a single job avoids the parallel cache-save race ("Cache save
+  # failed") and avoids building QEMU once per matrix entry.  The smoke
+  # test at the end turns a broken toolchain or a QEMU without vector
+  # support into a ~10s failure here instead of three long red jobs.
+  # --------------------------------------------------------------------
+  setup-tools:
+    name: Setup tools (GNU toolchain + QEMU)
+    # Must match HOST_IMAGE in .github/scripts/install-toolchain.sh: the
+    # pre-built GNU toolchain is published per host image.  ubuntu-24.04
+    # because the ubuntu-22.04 runner images are in their deprecation
+    # window (brownouts) since 2026-09-17.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # ---- GNU toolchain (pre-built release tarball) ----
+      - name: Restore toolchain cache
+        id: cache-toolchain
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: riscv-toolchain-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-toolchain.sh') }}
+
+      - name: Download and install GNU toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: bash .github/scripts/install-toolchain.sh "${GITHUB_WORKSPACE}/.toolchain"
+
+      - name: Save toolchain cache
+        if: steps.cache-toolchain.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: riscv-toolchain-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-toolchain.sh') }}
+
+      # ---- QEMU (built from the upstream release tarball) ----
+      - name: Restore QEMU cache
+        id: cache-qemu
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.qemu
+          key: qemu-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-qemu.sh') }}
+
+      - name: Build and install QEMU
+        if: steps.cache-qemu.outputs.cache-hit != 'true'
+        # Build outside the checkout: the QEMU source plus build tree is ~2 GB.
+        working-directory: ${{ runner.temp }}
+        run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-qemu.sh" "${GITHUB_WORKSPACE}/.qemu"
+
+      - name: Save QEMU cache
+        if: steps.cache-qemu.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/.qemu
+          key: qemu-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-qemu.sh') }}
+
+      - name: Add tools to PATH
+        run: |
+          echo "${GITHUB_WORKSPACE}/.toolchain/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/.qemu/bin" >> "$GITHUB_PATH"
+
+      - name: Verify tools
+        run: |
+          riscv64-unknown-linux-gnu-g++ --version
+          qemu-riscv64 --version
+
+      - name: Smoke test (static RVV binary under qemu-riscv64)
+        run: bash .github/scripts/smoke-test.sh
+
+  # --------------------------------------------------------------------
+  # One job per suite, so the three builds/runs proceed in parallel and a
+  # failure is attributable to a single suite.  'make -j' builds one ELF
+  # per .cpp with no shared intermediates, so a parallel build is safe.
+  # --------------------------------------------------------------------
+  vector-test:
+    name: ${{ matrix.suite }}
+    needs: setup-tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [vx, vf, vls]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Restore toolchain cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: riscv-toolchain-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-toolchain.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore QEMU cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.qemu
+          key: qemu-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-qemu.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Add tools to PATH
+        run: |
+          echo "${GITHUB_WORKSPACE}/.toolchain/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/.qemu/bin" >> "$GITHUB_PATH"
+
+      - name: Build ${{ matrix.suite }}
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: |
+          make clean
+          make -j"$(nproc)"
+
+      # shell: bash selects 'bash -eo pipefail', so the tee below cannot mask a
+      # failing 'make qemu'; the default step shell has no pipefail.
+      - name: Run ${{ matrix.suite }} under QEMU
+        shell: bash
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: make qemu 2>&1 | tee "${GITHUB_WORKSPACE}/${{ matrix.suite }}.log"
+
+      - name: Upload QEMU run log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.suite }}-qemu-log
+          path: ${{ matrix.suite }}.log
+          retention-days: 14
+          if-no-files-found: ignore
