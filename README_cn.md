@@ -4,7 +4,7 @@
 
 `DAMO-RV-ATS` 是面向 RISC-V ISA 扩展的自检式（self-checking）兼容性验证测试框架。它向被测实现注入随机指令序列，并与每个用例内置的软件黄金模型逐元素比对结果，因此一次运行验证的是真实的体系结构行为，而不仅仅是"指令没有触发异常"。
 
-当前覆盖 **667 条**指令测试用例，涵盖 RVV 1.0 基础扩展（整数、浮点、访存）以及向量位操作与向量密码扩展。
+当前覆盖 **671 条**指令测试用例，涵盖 RVV 1.0 基础扩展（整数、浮点、访存）、向量浮点扩展（BF16、FP16）以及向量位操作与向量密码扩展。
 
 ---
 
@@ -27,9 +27,18 @@
 
 | 目录 | 覆盖范围 | 用例数 | `-march` |
 |------|----------|--------|----------|
-| `vx/` | **整数** — 带进位/借位加减、逻辑与移位、最值、比较、乘除与取余、乘加、加宽与缩窄算术、定点（饱和与舍入）运算、掩码逻辑与掩码位操作、归约、排列、数据搬移、符号/零扩展 | 213 | `rv64gcv` |
-| `vf/` | **浮点** — 加减乘除与开方、最值、符号注入、完整的融合乘加族、加宽浮点算术、浮点比较、浮点↔整数与浮点↔浮点转换（含向零舍入与奇数舍入）、浮点归约、`vfrec7`/`vfrsqrt7`、浮点搬移与 slide | 101 | `rv64gcv` |
-| `vls/` | **访存与配置** — 单位步长、跨步、索引（有序/无序）访存，以及各自的 segment（2–8 字段）变体，掩码访存、fault-only-first 加载、整寄存器搬移，以及 `vsetvli`/`vsetivli`/`vsetvl` | 313 | `rv64gcv` |
+| `vector.int/` | **整数** — 带进位/借位加减、逻辑与移位、最值、比较、乘除与取余、乘加、加宽与缩窄算术、定点（饱和与舍入）运算、掩码逻辑与掩码位操作、归约、排列、数据搬移、符号/零扩展 | 213 | `rv64gcv` |
+| `vector.float/` | **浮点** — 加减乘除与开方、最值、符号注入、完整的融合乘加族、加宽浮点算术、浮点比较、浮点↔整数与浮点↔浮点转换（含向零舍入与奇数舍入）、浮点归约、`vfrec7`/`vfrsqrt7`、浮点搬移与 slide | 101 | `rv64gcv` |
+| `vector.ldst/` | **访存与配置** — 单位步长、跨步、索引（有序/无序）访存，以及各自的 segment（2–8 字段）变体，掩码访存、fault-only-first 加载、整寄存器搬移，以及 `vsetvli`/`vsetivli`/`vsetvl` | 313 | `rv64gcv` |
+
+### 向量浮点扩展
+
+| 目录 | 扩展 | 覆盖范围 | 用例数 | `-march` |
+|------|------|----------|--------|----------|
+| `vector.float/` | Zvfh | 半精度（FP16）向量浮点算术 — `vector.float/` 目录中 95 个用例同时覆盖 `SEW=16` 半精度路径 | (含于 vector.float) | `rv64gcv` |
+| `vector.float/` | Zvfhmin | 半精度最小转换子集 — `vfwcvt.f.f.v`、`vfncvt.f.f.w`、`vfncvt.rod.f.f.w` | (含于 vector.float) | `rv64gcv` |
+| `zvfbfmin/` | Zvfbfmin | BF16↔FP32 加宽/缩窄转换（`vfwcvtbf16.f.f.v`、`vfncvtbf16.f.f.w`） | 2 | `rv64gcv_zvfbfmin` |
+| `zvfbfwma/` | Zvfbfwma | BF16 加宽乘累加（`vfwmaccbf16.vv`、`vfwmaccbf16.vf`） | 2 | `rv64gcv_zvfbfmin_zvfbfwma` |
 
 ### 向量位操作与向量密码扩展
 
@@ -56,7 +65,7 @@
 - **`vcsr`** — `vxrm` 舍入模式与 `vxsat` 饱和标志
 - **指令编码** — 操作数寄存器号、立即数，以及 `vm` 掩码位
 - **操作数数据** — 全范围随机并偏向边界值（零、±1、有符号/无符号极值、2 的幂，浮点用例还包含 NaN/Inf 模式）
-- **可配置比例的非法编码**（`--illegal-percent`）
+- **非法编码** — 由随机抽样自然产生（没有比例旋钮），每轮由用例的合法性模型判定，运行结束时打印非法条数与占比
 
 执行前，每个生成的用例都会按照该扩展的合法性约束进行检查 —— 寄存器组对齐、加宽/缩窄的重叠规则、EEW/EMUL 组合、访存对齐等。判定为非法的编码必须触发 `SIGILL`，判定为合法的编码则不得触发。
 
@@ -71,13 +80,14 @@ damo-rv-ats/
 ├── Makefile                  # 顶层构建入口，遍历 EXTENSIONS 列表
 ├── common/                   # 纯头文件框架与工具库
 │   ├── framework.h           # 配置管理、随机数引擎、JIT 执行、SIGILL 处理、命令行解析、录制/回放
-│   ├── v_common.h            # 向量工具：寄存器加载/存储、vsetvl、合法性检查
-│   ├── f_common.h            # 软件浮点/整数模型类型、NaN/Inf 判定、带舍入模式的转换
+│   ├── vector_common.h            # 向量工具：寄存器加载/存储、vsetvl、合法性检查
+│   ├── float_common.h            # 软件浮点/整数模型类型、NaN/Inf 判定、带舍入模式的转换
 │   ├── v_crypto_common.h     # 向量密码扩展共用的黄金模型原语
 │   └── baremetal_gen.h       # 在模糊测试过程中记录语义并生成独立裸机程序
 ├── thirdparty/               # argparse.hpp、json.hpp（nlohmann/json）
 ├── NORM/                     # V 扩展 normative rules 参考与规则-覆盖点映射
-├── vx/ vf/ vls/              # RVV 1.0 基础扩展测试用例
+├── vector.int/ vector.float/ vector.ldst/              # RVV 1.0 基础扩展测试用例（vector.float/ 同时覆盖 Zvfh/Zvfhmin）
+├── zvfbfmin/ zvfbfwma/       # 向量 BF16 浮点扩展测试用例
 ├── zvbb/ zvbc/               # 向量位操作扩展测试用例
 ├── zvkg/ zvkned/ zvknh/      # 向量密码扩展测试用例
 ├── zvksed/ zvksh/
@@ -95,9 +105,8 @@ damo-rv-ats/
 - **工具链** — `$(CROSS_COMPILE)g++`（默认），或 `COMPILER=clang` 时的
   `$(CROSS_COMPILE)clang++`。
   编译使用 C++17，并生成静态链接的产物。
-  `CROSS_COMPILE` 默认为空（本机构建）。
-  在其他主机上请设置，例如 `riscv64-unknown-linux-gnu-` 或
-  `riscv64-linux-gnu-`（Debian/Ubuntu）
+  `CROSS_COMPILE` 默认为 `riscv64-unknown-linux-gnu-`；其他前缀请覆盖，
+  例如 `riscv64-linux-gnu-`（Debian/Ubuntu）；在 RISC-V 主机上本机构建则置空。
 - **QEMU user 模式** — `qemu-riscv64`（`xlen=32` 时为 `qemu-riscv32`）
 - **可选，仅裸机流程需要** — `riscv64-unknown-elf-gcc` 与 `objdump`、`qemu-system-riscv64`、`sail_riscv_sim`
 
@@ -109,9 +118,9 @@ damo-rv-ats/
 
 ```bash
 make                          # 构建默认 EXTENSIONS 列表中的所有扩展
-make EXTENSIONS="vx zvbb"     # 构建指定子集
+make EXTENSIONS="vector.int zvbb"     # 构建指定子集
 make COMPILER=clang           # 使用 clang 构建
-make CROSS_COMPILE=<prefix>   # 工具链前缀（默认为空）
+make CROSS_COMPILE=<prefix>   # 工具链前缀（默认：riscv64-unknown-linux-gnu-）
 make xlen=32                  # 构建 rv32 目标
 make DEBUG=1                  # 以 -O0 -g 构建
 
@@ -124,10 +133,10 @@ make help                     # 列出全部 target 与选项
 ### 单个扩展或单个用例
 
 ```bash
-cd vx && make -j8             # 构建单个扩展
-cd vx && make qemu            # 构建并在 QEMU 下运行
+cd vector.int && make -j8             # 构建单个扩展
+cd vector.int && make qemu            # 构建并在 QEMU 下运行
 
-qemu-riscv64 vx/vadd.vv.elf --runtime 5000 --seed 42
+qemu-riscv64 vector.int/vadd.vv.elf --runtime 5000 --seed 42
 ```
 
 ### 裸机流程
@@ -135,10 +144,10 @@ qemu-riscv64 vx/vadd.vv.elf --runtime 5000 --seed 42
 裸机流程先在 QEMU user 模式下进行模糊测试并记录每轮迭代的语义，然后生成一个可以脱离操作系统编译执行的独立程序。
 
 ```bash
-make baremetal-generate EXTENSIONS=vx CASE=vadd.vv RUNTIME=100   # 生成 .baremetal.c / _entry.S / .ld
-make baremetal-compile  EXTENSIONS=vx CASE=vadd.vv               # 构建 <case>.baremetal.elf（及 .asm）
-make baremetal-run      EXTENSIONS=vx CASE=vadd.vv               # 在 qemu-system-riscv64 -M virt -cpu max 下运行
-make baremetal-sail     EXTENSIONS=vx CASE=vadd.vv               # 在 Sail RISC-V 模型中运行
+make baremetal-generate EXTENSIONS=vector.int CASE=vadd.vv RUNTIME=100   # 生成 .baremetal.c / _entry.S / .ld
+make baremetal-compile  EXTENSIONS=vector.int CASE=vadd.vv               # 构建 <case>.baremetal.elf（及 .asm）
+make baremetal-run      EXTENSIONS=vector.int CASE=vadd.vv               # 在 qemu-system-riscv64 -M virt -cpu max 下运行
+make baremetal-sail     EXTENSIONS=vector.int CASE=vadd.vv               # 在 Sail RISC-V 模型中运行
 ```
 
 省略 `CASE=` 则处理该扩展下的全部用例。生成的代码与数据地址无关（使用 `la`），通过 trap handler 跳过非法指令（`mepc += 4`），并以 `ecall` 标记执行结束。`baremetal-run` 会从 QEMU 中断日志中统计并报告非法指令数与 ecall 数。
@@ -154,20 +163,18 @@ make baremetal-sail     EXTENSIONS=vx CASE=vadd.vv               # 在 Sail RISC
 | `--seed`, `-s` | 固定随机种子以便复现 | `0`（自动生成） |
 | `--record` | 将执行过的用例写入 `.data` 文件 | `false` |
 | `--early-stop`, `-e` | 首个不一致即停止，而非继续执行 | `false` |
-| `--illegal-percent` | 生成非法编码的比例，范围 `[0,1]` | `-1`（不限制） |
-| `--max-retry` | 生成非法指令时的最大重试次数 | `10` |
 | `--log-level`, `-l` | `NONE` / `ERROR` / `WARN` / `INFO` / `DETAIL` / `VERBOSE` / `DEBUG` | `ERROR` |
 | `--baremetal` | 在生成数据文件的同时输出裸机源码（隐含 `--record`） | `false` |
 
 ```bash
 # 固定种子模糊测试 5000 轮并录制用例
-qemu-riscv64 vx/vadd.vv.elf --runtime 5000 --seed 42 --record
+qemu-riscv64 vector.int/vadd.vv.elf --runtime 5000 --seed 42 --record
 
 # 回放已录制的文件
-qemu-riscv64 vx/vadd.vv.elf --data
+qemu-riscv64 vector.int/vadd.vv.elf --data
 
 # 首错即停并输出详细日志
-qemu-riscv64 vx/vadd.vv.elf --runtime 10000 --early-stop --log-level INFO
+qemu-riscv64 vector.int/vadd.vv.elf --runtime 10000 --early-stop --log-level INFO
 ```
 
 不一致通过 `ERROR` 通道报告，并附带失败迭代的 CSR 值与向量配置；运行结束时输出汇总行，报告预期非法的用例数与实际执行的迭代数。
@@ -233,16 +240,16 @@ qemu-riscv64 vx/vadd.vv.elf --runtime 10000 --early-stop --log-level INFO
 - **随机数引擎** — 基于 `std::mt19937_64`，种子来自 `--seed` 或 `std::random_device`；`get_rand<T>()` 提供全范围随机，`get_rand_bound<T>()` 提供边界值偏向随机。
 - **JIT 执行** — `run_instruction()` 将生成的指令序列拷贝到 `mmap` 分配的可执行内存，执行 `fence.i` 后在目标机上原地执行。
 - **信号处理** — `SIGILL` 处理器记录预期异常是否被触发。
-- **编码生成** — `InstField` 表描述指令的位域布局，`get_inst()` 按字段随机填充，并遵循所要求的合法性与 `--illegal-percent` 比例。
+- **编码生成** — `InstField` 表描述指令的位域布局，`get_inst()` 按字段随机填充并遵守 `is_fix` 固定位；一轮编码是否非法完全由用例的 `check_illegal()` 判定，框架不会为了凑比例而重摇。
 
-### `common/v_common.h`
+### `common/vector_common.h`
 
 - **寄存器访问** — `load_vector` / `store_vector` 及其多寄存器变体，在被测指令前后生成 `vle`/`vse` 序列。
 - **CSR 配置** — `vsetvli_lmul_sew()` 配置向量长度与元素宽度；`csrrw()` 写入 `vstart`、`vxrm` 等。
 - **合法性检查** — 实现 V 规范中的约束集合：单宽度、加宽与缩窄的寄存器组对齐，扩展与归约检查，访存检查，以及寄存器组重叠规则。
 - **上下文保存/恢复** — 在 JIT 序列前后保存与恢复通用寄存器状态。
 
-### `common/f_common.h`
+### `common/float_common.h`
 
 浮点测试使用的软件模型类型：`fp16`/`bf16` 与窄整数类型及其确定的运算语义、NaN/Inf 判定，以及以舍入模式（`frm`）为参数并上报标志位的转换辅助函数。
 
@@ -259,7 +266,7 @@ qemu-riscv64 vx/vadd.vv.elf --runtime 10000 --early-stop --log-level INFO
 ## Normative Rules 参考（`NORM/`）
 
 - `NORM/v_norm.md` — 从 RISC-V "V" 扩展 v1.0 规范中提取的 435 条 normative rules，按章节分组，附中文解释以及每条规则关联的指令/CSR。
-- `NORM/vx.yaml` — normative rule 名称到覆盖点的机器可读映射。
+- `NORM/vector.int.yaml` — normative rule 名称到覆盖点的机器可读映射。
 
 ---
 
