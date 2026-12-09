@@ -130,8 +130,8 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 					      vector_cfg.lmul },
 					    { vector_cfg.len, vector_cfg.len });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -153,6 +153,7 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		cur_data, { "vd", "vs2" }, { vector_cfg.len, vector_cfg.len });
 
 	run_self_result<Ts2, Td>(cur_data);
+	relax_agnostic<Td>(cur_data, "vd", vector_cfg.len);
 
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });

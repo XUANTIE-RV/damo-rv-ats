@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../common/v_common.h"
+#include "../common/vector_common.h"
 
 const std::vector<InstField> vop_inst_fields = {
 	{ 31, 26, 0x14, true, RegClass::NotReg, "funct6" },
@@ -101,7 +101,7 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 	std::vector<uint32_t> insts;
 
 	save_context(insts);
-	vzero_all(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<Td, Ts1, Ts2, uint8_t>(
 		insts, cur_data, { "vd", "vs1", "vs2", "vm" },
@@ -113,8 +113,8 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ vector_cfg.lmul, vector_cfg.lmul, vector_cfg.lmul, lmul_m1 },
 		{ vector_cfg.len, vector_cfg.len, vector_cfg.len, vlenb });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -137,6 +137,7 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ vector_cfg.len, vector_cfg.len, vector_cfg.len, vlenb });
 
 	run_self_result<Ts1, Ts2, Td>(cur_data);
+	relax_agnostic<Td>(cur_data, "vd", vector_cfg.len);
 
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });
