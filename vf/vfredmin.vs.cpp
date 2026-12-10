@@ -60,6 +60,10 @@ template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 	Td *selfcheck_data = static_cast<Td *>(
 		cur_data.map_selfcheck_typed_value["vd"].get());
 
+	/* vl=0: vd is not updated (norm:vreduction_vl_0). */
+	if (vector_cfg.len == 0)
+		return 0;
+
 	// Initialize accumulator with scalar operand vs1[0]
 	Td accumulator = vs1_data[0];
 

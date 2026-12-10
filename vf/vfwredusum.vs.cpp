@@ -65,6 +65,10 @@ template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 	Td *selfcheck_data = static_cast<Td *>(
 		cur_data.map_selfcheck_typed_value["vd"].get());
 
+	/* vl=0: vd is not updated (norm:vreduction_vl_0). */
+	if (vector_cfg.len == 0)
+		return 0;
+
 	// Initialize accumulator with scalar operand vs1[0] (2*SEW-width)
 	Td accumulator = vs1_data[0];
 
@@ -83,6 +87,14 @@ template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 			vs2_data[j].m_data.fdata);
 		accumulator = accumulator + promoted;
 	}
+
+	/* The ordered sum is only one valid result (norm:vfredusum_op) */
+	Td *hw_data = static_cast<Td *>(
+		cur_data.map_afterinst_typed_value["vd"].get());
+	if (hw_data && fp_red_usum_accepts<Ts2, Td>(
+			       vs1_data[0], vs2_data, vector_cfg.len,
+			       vm_bit ? nullptr : vm_data, hw_data[0]))
+		accumulator = hw_data[0];
 
 	selfcheck_data[0] = accumulator;
 	return 0;
