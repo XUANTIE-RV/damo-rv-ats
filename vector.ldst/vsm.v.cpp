@@ -19,12 +19,19 @@ const std::vector<InstField> vop_inst_fields = {
 
 int check_illegal(c_data &cur_data)
 {
-	/* vsm.v: EMUL is always 1 regardless of SEW/LMUL, no masking.
-	 * Cannot use vext_check_store here because it computes EMUL from
-	 * SEW/LMUL which does not apply to mask load/store instructions.
-	 * Only need to verify nf==0 (mask store is not a segment instruction). */
 	int nf = cur_data.map_reg_index["nf"];
-	int illegal = (nf != 0);
+	int vs3 = cur_data.map_reg_index["vs3"];
+
+	/* Mask store: a single register at EMUL=1 regardless of vtype SEW/LMUL,
+	 * always unmasked; the only reserved encoding is a non-zero nf (a mask
+	 * store is never a segment instruction). */
+	ValidationConfig config = {
+		.custom_checker = [&](const std::optional<VregOperand> &dst,
+				      const std::vector<VregOperand> &sources)
+			-> bool { return nf == 0; },
+	};
+	int illegal = !(VectorRegValidator::validate(
+		std::nullopt, { VregOperand::one_pow(vs3) }, 1, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

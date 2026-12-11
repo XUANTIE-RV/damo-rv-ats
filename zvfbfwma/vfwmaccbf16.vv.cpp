@@ -36,7 +36,7 @@ int check_illegal(c_data &cur_data)
 				      VregOperand::one_pow(vs1),
 				      VregOperand::one_pow(vs2),
 			      },
-			      vm_bit, Presets::WIDEN)) ||
+			      vm_bit, Presets::WIDEN_ACC)) ||
 		      (vd == vs1) || (vd == vs2);
 	// Reserved encoding: SEW must be 16 (BF16). Any other SEW is illegal.
 	illegal = illegal || (vector_cfg.sew != sew_e16);

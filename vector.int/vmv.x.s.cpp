@@ -26,18 +26,21 @@ const std::vector<InstField> vop_inst_fields = {
 // =============================================================================
 int check_illegal(c_data &cur_data)
 {
-	// vm is fixed to 1 (vm=0 is reserved/illegal encoding)
-	// vs1 is fixed to 0x00
-	// Ignores LMUL, so no alignment checks needed
-	// rd is a scalar register, so no vector overlap checks needed
-	// Reference: vmadc.vvm.cpp uses VectorRegValidator::validate, but
-	// vmv.x.s does not require any such checks since:
-	//   - vm is always 1 (no mask check)
-	//   - LMUL is ignored (no alignment check)
-	//   - destination is scalar rd (no vector overlap check)
 	int vs2 = cur_data.map_reg_index["vs2"];
 	int vm_bit = cur_data.map_reg_index["vm"];
-	int illegal = !vext_check_load(vs2, 1, vector_cfg.sew, vm_bit);
+
+	/* vmv.x.s copies vs2[0] into the scalar rd; vm is fixed to 1 (vm=0 is
+	 * reserved) and vs1 is fixed to 0, so there is no mask operand and no
+	 * vector destination.  The move itself ignores LMUL, but vs2 is still
+	 * read as an EEW==SEW group (EMUL==LMUL) whose alignment and v0-v31
+	 * range the DUT validates, so VectorRegValidator checks both.  check_vm
+	 * is a no-op here because vm is always 1. */
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vm = true,
+	};
+	int illegal = !(VectorRegValidator::validate(VregOperand::one_pow(vs2),
+						     {}, vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

@@ -1667,9 +1667,15 @@ void run_instruction(std::vector<uint32_t> &instructions_queue)
 		}
 	} mmap_guard{ codeMemory, kInstructionSize + 4 };
 
-	std::ifstream inFile(binfilename, std::ios::binary);
-	inFile.read(reinterpret_cast<char *>(codeMemory), kInstructionSize);
-	inFile.close();
+	/* Fill the executable buffer straight from the in-memory instruction
+	 * array.  This used to read the bytes back from the shared
+	 * "<test>.cpp.bin" file written above, which raced whenever two
+	 * instances of the same test ran concurrently: each rewrites that
+	 * fixed-name file every iteration, so a process could read back
+	 * another's torn / different-length bytes and execute garbage,
+	 * faulting with SIGSEGV.  The .bin artifact is still written above for
+	 * debugging, but execution no longer depends on it. */
+	memcpy(codeMemory, instructions.get(), kInstructionSize);
 
 	uint32_t retInstruction = 0x8067; //jalr x0, 0(x1)
 	memcpy(reinterpret_cast<uint8_t *>(codeMemory) + kInstructionSize,

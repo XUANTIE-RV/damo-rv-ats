@@ -22,8 +22,31 @@ static constexpr int NFIELDS = 3;
 int check_illegal(c_data &cur_data)
 {
 	int nf = cur_data.map_reg_index["nf"];
+	int vm_bit = cur_data.map_reg_index["vm"];
 	int vs3 = cur_data.map_reg_index["vs3"];
-	int illegal = !(vext_check_store(vs3, nf + 1, sew_e32));
+
+	/* NFIELDS = nf+1 source groups, each at EMUL = LMUL * EEW/SEW; a store
+	 * has no vector destination, so check_vm stays off.  The
+	 * segment-only rule (NFIELDS*EMUL <= 8, group
+	 * not past v31) goes through custom_checker. */
+	int tmp_lmul = (int)vector_cfg.lmul;
+	if (tmp_lmul > 4)
+		tmp_lmul -= 8;
+	int emul = (int)sew_e32 - (int)vector_cfg.sew + tmp_lmul;
+	if (emul < 0)
+		emul += 8;
+	ValidationConfig config = {
+		.check_align = true,
+		.custom_checker =
+			[&](const std::optional<VregOperand> &dst,
+			    const std::vector<VregOperand> &sources) -> bool {
+			return is_legal_nf(sources[0].idx, nf + 1, emul);
+		},
+	};
+	int illegal = !(VectorRegValidator::validate(
+		std::nullopt,
+		{ VregOperand::custom(vs3, (int)sew_e32 - (int)vector_cfg.sew) },
+		vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

@@ -19,9 +19,20 @@ const std::vector<InstField> vop_inst_fields = {
 
 int check_illegal(c_data &cur_data)
 {
-	int nf = cur_data.map_reg_index["nf"];
+	int vm_bit = cur_data.map_reg_index["vm"];
 	int vs3 = cur_data.map_reg_index["vs3"];
-	int illegal = !(vext_check_store(vs3, nf, sew_e16));
+
+	/* NFIELDS=1; a store has no vector destination, the data source vs3
+	 * sits at EMUL = LMUL * EEW/SEW.  check_vm stays off, as a store has
+	 * no vector destination for a mask rule to guard;
+	 * VectorRegValidator covers the EMUL range and vs3 alignment/range. */
+	ValidationConfig config = {
+		.check_align = true,
+	};
+	int illegal = !(VectorRegValidator::validate(
+		std::nullopt,
+		{ VregOperand::custom(vs3, (int)sew_e16 - (int)vector_cfg.sew) },
+		vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

@@ -1481,15 +1481,6 @@ template <typename T> T brev(T x)
 	return result;
 }
 
-/*
- * Vector register should aligned with the passed-in LMUL (EMUL).
- * If LMUL < 0, i.e. fractional LMUL, any vector register is allowed.
- */
-int is_align(const int vd, const int lmul)
-{
-	return (lmul > 4 || (vd % (1 << lmul) == 0));
-}
-
 /* Destination vector register group cannot overlap source mask register. */
 int is_legal_vm(int vm_bit, int vd)
 {
@@ -1509,46 +1500,6 @@ int is_legal_nf(int vd, int nf, int lmul)
 {
 	int size = (lmul < 4) ? nf << lmul : nf;
 	return size <= 8 && vd + size <= 32;
-}
-
-/*
- * Vector unit-stride, strided, unit-stride segment, strided segment
- * store check function.
- *
- * Rules to be checked here:
- *   1. EMUL must within the range: 1/8 <= EMUL <= 8. (Section 7.3)
- *   2. Destination vector register number is multiples of EMUL.
- *      (Section 3.4.2, 7.3)
- *   3. The EMUL setting must be such that EMUL * NFIELDS ≤ 8. (Section 7.8)
- *   4. Vector register numbers accessed by the segment load or store
- *      cannot increment past 31. (Section 7.8)
- */
-int vext_check_store(int vd, int nf, int eew)
-{
-	int tmp_lmul = (vector_cfg.lmul > 4) ? vector_cfg.lmul - 8 :
-					       vector_cfg.lmul;
-	int emul = eew - vector_cfg.sew + tmp_lmul;
-	if (emul < -3 || emul > 3)
-		return 0;
-	if (emul < 0)
-		emul = emul + 8;
-	return is_align(vd, emul) && is_legal_nf(vd, nf, emul);
-}
-
-/*
- * Vector unit-stride, strided, unit-stride segment, strided segment
- * load check function.
- *
- * Rules to be checked here:
- *   1. All rules applies to store instructions are applies
- *      to load instructions.
- *   2. Destination vector register group for a masked vector
- *      instruction cannot overlap the source mask register (v0).
- *      (Section 5.3)
- */
-int vext_check_load(int vd, int nf, int eew, int vm_bit)
-{
-	return vext_check_store(vd, nf, eew) && is_legal_vm(vm_bit, vd);
 }
 
 struct VregOperand {

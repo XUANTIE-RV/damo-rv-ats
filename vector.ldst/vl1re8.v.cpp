@@ -25,8 +25,18 @@ const std::vector<InstField> vop_inst_fields = {
 
 int check_illegal(c_data &cur_data)
 {
-	/* NFIELDS=1: no alignment constraint on vd */
-	int illegal = 0;
+	int vd = cur_data.map_reg_index["vd"];
+
+	/* Whole-register load: 1 register(s), independent of vtype SEW/LMUL
+	 * and always unmasked, so EMUL/alignment do not derive from the vtype;
+	 * the only rule is that vd is aligned to the register count. */
+	ValidationConfig config = {
+		.custom_checker = [&](const std::optional<VregOperand> &dst,
+				      const std::vector<VregOperand> &sources)
+			-> bool { return (dst->idx % 1) == 0; },
+	};
+	int illegal = !(VectorRegValidator::validate(VregOperand::one_pow(vd),
+						     {}, 1, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

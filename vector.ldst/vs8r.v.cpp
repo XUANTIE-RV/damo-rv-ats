@@ -26,8 +26,17 @@ const std::vector<InstField> vop_inst_fields = {
 int check_illegal(c_data &cur_data)
 {
 	int vs3 = cur_data.map_reg_index["vs3"];
-	/* NFIELDS=8: vs3 must be 8-aligned */
-	int illegal = (vs3 % 8 != 0);
+
+	/* Whole-register store: 8 register(s), independent of vtype SEW/LMUL
+	 * and always unmasked; the only rule is that vs3 is aligned to the
+	 * register count. */
+	ValidationConfig config = {
+		.custom_checker = [&](const std::optional<VregOperand> &dst,
+				      const std::vector<VregOperand> &sources)
+			-> bool { return (sources[0].idx % 8) == 0; },
+	};
+	int illegal = !(VectorRegValidator::validate(
+		std::nullopt, { VregOperand::one_pow(vs3) }, 1, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

@@ -33,7 +33,28 @@ int check_illegal(c_data &cur_data)
 	int nf = cur_data.map_reg_index["nf"];
 	int vm_bit = cur_data.map_reg_index["vm"];
 	int vd = cur_data.map_reg_index["vd"];
-	int illegal = !(vext_check_load(vd, nf + 1, sew_e16, vm_bit));
+
+	/* NFIELDS = nf+1 destination groups, each at EMUL = LMUL * EEW/SEW.
+	 * VectorRegValidator covers the EMUL range, vd alignment, the
+	 * masked-destination-vs-v0 rule and norm:vreg_source_eew_rsv; the
+	 * segment-only rule (NFIELDS*EMUL <= 8, group not past v31) goes
+	 * through custom_checker via is_legal_nf(). */
+	int tmp_lmul = (int)vector_cfg.lmul;
+	if (tmp_lmul > 4)
+		tmp_lmul -= 8;
+	int emul = (int)sew_e16 - (int)vector_cfg.sew + tmp_lmul;
+	if (emul < 0)
+		emul += 8;
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vm = true,
+		.custom_checker = [&](const std::optional<VregOperand> &dst,
+				      const std::vector<VregOperand> &sources)
+			-> bool { return is_legal_nf(dst->idx, nf + 1, emul); },
+	};
+	int illegal = !(VectorRegValidator::validate(
+		VregOperand::custom(vd, (int)sew_e16 - (int)vector_cfg.sew), {},
+		vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

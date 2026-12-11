@@ -19,10 +19,20 @@ const std::vector<InstField> vop_inst_fields = {
 
 int check_illegal(c_data &cur_data)
 {
-	int nf = cur_data.map_reg_index["nf"];
 	int vm_bit = cur_data.map_reg_index["vm"];
 	int vd = cur_data.map_reg_index["vd"];
-	int illegal = !(vext_check_load(vd, nf, sew_e16, vm_bit));
+
+	/* NFIELDS=1; the data EEW is fixed by the opcode, so the destination
+	 * group sits at EMUL = LMUL * EEW/SEW.  VectorRegValidator covers the
+	 * EMUL range, vd alignment/range, the masked-destination-vs-v0 rule and
+	 * norm:vreg_source_eew_rsv. */
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vm = true,
+	};
+	int illegal = !(VectorRegValidator::validate(
+		VregOperand::custom(vd, (int)sew_e16 - (int)vector_cfg.sew), {},
+		vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

@@ -32,13 +32,21 @@ static uint64_t g_fflags_gold = 0;
 
 int check_illegal(c_data &cur_data)
 {
-	// vm is fixed to 1 (vm=0 is reserved/illegal encoding)
-	// vs2 is fixed to 0x00
-	// Ignores LMUL, so no alignment checks needed
-	// rs1 is a scalar float register, so no vector overlap checks needed
 	int vd = cur_data.map_reg_index["vd"];
 	int vm_bit = cur_data.map_reg_index["vm"];
-	int illegal = !vext_check_load(vd, 1, vector_cfg.sew, vm_bit);
+
+	/* vfmv.s.f copies the scalar float fs1 into vd[0]; vm is fixed to 1
+	 * (vm=0 is reserved) and vs2 is fixed to 0, so there is no mask operand
+	 * and no vector source.  The move itself ignores LMUL, but vd is still
+	 * written as an EEW==SEW group (EMUL==LMUL) whose alignment and v0-v31
+	 * range the DUT validates, so VectorRegValidator checks both.  check_vm
+	 * is a no-op here because vm is always 1. */
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vm = true,
+	};
+	int illegal = !(VectorRegValidator::validate(VregOperand::one_pow(vd),
+						     {}, vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }
