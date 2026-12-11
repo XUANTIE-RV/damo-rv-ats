@@ -30,12 +30,14 @@ int check_illegal(c_data &cur_data)
 				    .check_vm = true,
 				    .check_vstart = true,
 				    .force_no_overlap = true };
-	int illegal = !(
-		VectorRegValidator::validate(VregOperand::one_pow(vd),
-					     {
-						     VregOperand::one_pow(vs2),
-					     },
-					     vm_bit, config));
+	int illegal = !(VectorRegValidator::validate(
+		VregOperand::one_pow(vd),
+		{
+			/* norm:viota_op reads a source
+						      * mask register, i.e. EEW=1. */
+			VregOperand::mask_src(vs2),
+		},
+		vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

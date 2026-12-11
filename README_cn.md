@@ -281,6 +281,20 @@ qemu-riscv64 vector.int/vadd.vv.elf --runtime 10000 --early-stop --log-level INF
 
 ---
 
+## 特殊编译选项：`VREG_SOURCE_EEW_RSV`
+
+**默认不开启。** 用 `make VREG_SOURCE_EEW_RSV=1` 开启本次编译；顶层 `make` 会把它传递给每个 suite。
+
+该开关只控制一条黄金模型规则 `norm:vreg_source_EEW_rsv`：masked 指令以 EEW=1 读取 `v0`，因此若同一编码又以 EEW=SEW 把 `v0` 当作源操作数（`vs1`/`vs2`）读取，该编码属于 *reserved*，必须抛出非法指令异常。
+
+这是 **post-RVV1.0 的改动**。已批准的 RVV 1.0 文本只把*目的*寄存器与 `v0` 的重叠列为 reserved，也就是宏关闭时框架检查的范围；源操作数这条是之后才补充的，自 2023-06-26 "V" 章节并入官方 RISC-V ISA manual 起（commit `9cd24d51`）就一直存在，即 `20240411` 之后的每个正式发布版本都包含它。
+
+如果需要对齐最新的 SPEC 与上游 QEMU，请打开此宏。上游 QEMU 无条件执行该规则（`target/riscv/tcg/insn_trans/trans_rvv.c.inc` 中的 `vext_check_input_eew`），且没有提供任何放宽手段：既没有对应的 CPU 属性或 `-cpu` 型号，`vext_spec` 也只接受 `v1.0`，而 `env.vext_ver` 根本不会被译码路径读取。GitHub CI 编译时开启此宏。
+
+如果被测实现只实现了 RVV 1.0 的目的寄存器规则，请保持关闭。宏开启后，这类实现会对每个把 `v0` 用作源操作数的 masked 用例报 `Expected SIGILL signal was not raised`。
+
+---
+
 ## 许可证
 
 Apache License 2.0 —— 详见 [LICENSE](LICENSE)。

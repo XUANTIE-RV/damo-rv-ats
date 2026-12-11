@@ -282,6 +282,34 @@ Hooks the Linux fuzzing path, records the vector/scalar/memory state each iterat
 
 ---
 
+## Special Build Option: `VREG_SOURCE_EEW_RSV`
+
+**Off by default.** Enable a build with `make VREG_SOURCE_EEW_RSV=1`; the
+top-level `make` forwards it to every suite.
+
+The switch controls a single golden-model rule, `norm:vreg_source_EEW_rsv`: a
+masked instruction reads `v0` at EEW=1, so an encoding that also reads `v0` as a
+source operand (`vs1`/`vs2`) at EEW=SEW is *reserved* and must raise an illegal
+instruction exception.
+
+This is a **post-RVV1.0 change**. The ratified RVV 1.0 text reserves only the
+*destination* overlap with `v0`, which is what the framework checks while the
+macro is off. The source-operand rule was added later and has been carried in the
+official RISC-V ISA manual since the "V" chapter was merged on 2023-06-26 (commit
+`9cd24d51`), i.e. in every release from `20240411` onward.
+
+Turn the macro on to align with the latest SPEC and with upstream QEMU. Upstream
+enforces the rule unconditionally (`vext_check_input_eew` in
+`target/riscv/tcg/insn_trans/trans_rvv.c.inc`) and offers no way to relax it: no
+CPU property, no `-cpu` model, and `vext_spec` accepts only `v1.0` while
+`env.vext_ver` is never read by the decoder. GitHub CI builds with the macro on.
+
+Leave it off when the target implements only the RVV 1.0 destination rule. With
+the macro on, such a target reports `Expected SIGILL signal was not raised` for
+every masked case that uses `v0` as a source operand.
+
+---
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE).

@@ -23,12 +23,15 @@ int check_illegal(c_data &cur_data)
 	ValidationConfig config = { .check_align = true,
 				    .check_overlap = true,
 				    .check_vm = true };
-	int illegal = !(
-		VectorRegValidator::validate(VregOperand::one_pow(vd),
-					     {
-						     VregOperand::one_pow(vs2),
-					     },
-					     vm_bit, config));
+	/* vid.v takes no source operand: norm:vid_vs2_nv0_rsv fixes its vs2
+	 * field to v0, so feeding that field to the validator as a register
+	 * read would be wrong. */
+	int illegal =
+		!(VectorRegValidator::validate(VregOperand::one_pow(vd),
+					       {
+						       VregOperand::none(),
+					       },
+					       vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

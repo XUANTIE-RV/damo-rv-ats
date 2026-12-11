@@ -12,6 +12,8 @@ COMPILER ?= gcc
 # `make CROSS_COMPILE=riscv64-linux-gnu-`, or `make CROSS_COMPILE=` for a
 # native build on a RISC-V host.
 CROSS_COMPILE ?= riscv64-unknown-linux-gnu-
+QEMU_BIN ?= qemu-riscv${xlen}
+QEMU_CPU ?=
 
 ifeq ($(COMPILER),clang)
 CC := $(CROSS_COMPILE)clang
@@ -24,6 +26,14 @@ endif
 CFLAGS :=  -march=rv$(xlen)gcv -static -Os -ffunction-sections -fdata-sections -I../common -I../thirdparty -std=c++17
 CXXFLAGS :=  -march=rv$(xlen)gcv -mabi=${abi} -static -Os -ffunction-sections -fdata-sections -I../common -I../thirdparty -std=c++17
 LDFLAGS := -Wl,--gc-sections
+
+# Post-RVV1.0 clarification (norm:vreg_source_EEW_rsv): a masked instruction
+# reads v0 at EEW=1, so it may not also read v0 as a source operand (vs1/vs2).
+# Off by default; enable with `make VREG_SOURCE_EEW_RSV=1`.  See README
+# "Build Option: VREG_SOURCE_EEW_RSV".
+ifdef VREG_SOURCE_EEW_RSV
+CXXFLAGS += -DVREG_SOURCE_EEW_RSV
+endif
 
 ifdef DEBUG
 CFLAGS += -O0 -g
@@ -80,7 +90,7 @@ all: $(EXE_CPP)
 qemu: $(EXE_CPP)
 	@pass=0; fail=0; failed=""; \
 	for elf in $(EXE_CPP); do \
-		cmd="qemu-riscv${xlen} $$elf $(TEST_ARGS)"; \
+		cmd="${QEMU_BIN} $(if $(QEMU_CPU),-cpu $(QEMU_CPU),) $$elf $(TEST_ARGS)"; \
 		echo "==== $$cmd ===="; \
 		if $$cmd; then \
 			pass=$$((pass + 1)); \

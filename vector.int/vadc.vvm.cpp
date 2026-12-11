@@ -28,7 +28,14 @@ int check_illegal(c_data &cur_data)
 		return 1;
 	}
 
-	ValidationConfig config = { .check_align = true, .check_vm = true };
+	/* norm:vadc_vsbc_masked_write_all_elem: encoded with vm=0 but every
+	 * body element is operated on, so v0 is the carry/borrow input rather
+	 * than a predication mask.  The reserved condition for this family is
+	 * vd==v0 (norm:vadc_vsbc_vd_v0_rsv), which the destination check in
+	 * validate() still applies via the raw vm bit. */
+	ValidationConfig config = { .check_align = true,
+				    .check_vm = true,
+				    .predicated = false };
 	int illegal = !(
 		VectorRegValidator::validate(VregOperand::one_pow(vd),
 					     {

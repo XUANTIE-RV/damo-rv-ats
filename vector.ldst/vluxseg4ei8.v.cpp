@@ -45,60 +45,50 @@ int check_illegal(c_data &cur_data)
 		return 1;
 	}
 
-	/* Data EMUL = LMUL (since data EEW = SEW) */
-	int data_emul_signed = (vector_cfg.lmul > 4) ?
-				       (int)vector_cfg.lmul - 8 :
-				       (int)vector_cfg.lmul;
+	/* Data EEW == SEW, so each destination field sits at LMUL; the index
+	 * is read at its own EEW, expressed as an EMUL ratio over SEW. */
+	int tmp_lmul = (int)vector_cfg.lmul;
+	if (tmp_lmul > 4)
+		tmp_lmul -= 8;
+	int index_eew_ratio = idx_emul_signed - tmp_lmul;
 
-	if (!is_legal_nf(vd, nf + 1, vector_cfg.lmul)) {
-		print_illegal_status(1);
-		return 1;
-	}
+	/* VectorRegValidator covers index/destination alignment and range, the
+	 * masked-destination-vs-v0 rule, and norm:vreg_source_eew_rsv (the v0
+	 * mask at EEW=1 vs the index read at its EEW).  The two segment-only
+	 * rules - EMUL*NFIELDS legality and every destination field staying
+	 * out of the index register group - go through custom_checker. */
+	ValidationConfig config = {
+		.check_align = true,
+		.check_overlap = false,
+		.check_vm = true,
+		.custom_checker =
+			[&](const std::optional<VregOperand> &dst,
+			    const std::vector<VregOperand> &sources) -> bool {
+			if (!dst.has_value())
+				return true;
+			int d = dst->idx;
+			int s = sources[0].idx;
+			if (!is_legal_nf(d, nf + 1, vector_cfg.lmul))
+				return false;
+			int vd_stride = 1;
+			if (tmp_lmul > 0)
+				vd_stride = 1 << tmp_lmul;
+			int idx_size = 1;
+			if (idx_emul_signed > 0)
+				idx_size = 1 << idx_emul_signed;
+			for (int f = 0; f < NFIELDS; f++) {
+				int field_start = d + f * vd_stride;
+				if (field_start < s + idx_size &&
+				    s < field_start + vd_stride)
+					return false;
+			}
+			return true;
+		},
+	};
 
-	/* Check vd alignment to data EMUL */
-	if (data_emul_signed >= 0 && (vd % (1 << data_emul_signed)) != 0) {
-		print_illegal_status(1);
-		return 1;
-	}
-
-	/* Check vs2 alignment to index EMUL */
-	if (idx_emul_signed >= 0 && (vs2 % (1 << idx_emul_signed)) != 0) {
-		print_illegal_status(1);
-		return 1;
-	}
-
-	/* Check vm: masked instruction cannot have vd overlap v0 */
-	if (!is_legal_vm(vm_bit, vd)) {
-		print_illegal_status(1);
-		return 1;
-	}
-
-	/* Check vd + index EMUL register group size does not exceed 32 */
-	int idx_group_size = (idx_emul_signed >= 0) ? (1 << idx_emul_signed) :
-						      1;
-	if (vs2 + idx_group_size > 32) {
-		print_illegal_status(1);
-		return 1;
-	}
-
-	/* For indexed segment loads, ALL nf destination register groups
-	 * cannot overlap the source index register group (vs2).
-	 * Data EMUL stride per field: */
-	int vd_stride = (data_emul_signed >= 0) ? (1 << data_emul_signed) : 1;
-	int vs2_start = vs2;
-	int vs2_end = vs2 + idx_group_size;
-
-	for (int f = 0; f < NFIELDS; f++) {
-		int field_start = vd + f * vd_stride;
-		int field_end = field_start + vd_stride;
-		/* Check if [field_start, field_end) overlaps [vs2_start, vs2_end) */
-		if (field_start < vs2_end && vs2_start < field_end) {
-			print_illegal_status(1);
-			return 1;
-		}
-	}
-
-	int illegal = 0;
+	int illegal = !(VectorRegValidator::validate(
+		VregOperand::one_pow(vd),
+		{ VregOperand::custom(vs2, index_eew_ratio) }, vm_bit, config));
 	print_illegal_status(illegal);
 	return illegal;
 }

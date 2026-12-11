@@ -105,11 +105,15 @@ int check_illegal(c_data &cur_data)
 	int vs2 = cur_data.map_reg_index["vs2"];
 	int vs1 = cur_data.map_reg_index["vs1"];
 	int vd = cur_data.map_reg_index["vd"];
-	ValidationConfig config = { .check_align = true, .check_vstart = true };
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vstart = true,
+		.check_source_eew = true,
+	};
 	int illegal = !(
 		VectorRegValidator::validate(VregOperand::none(),
 					     {
-						     VregOperand::none(),
+						     VregOperand::scalar(vs1),
 						     VregOperand::one_pow(vs2),
 					     },
 					     vm_bit, config));

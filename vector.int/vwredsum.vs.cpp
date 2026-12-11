@@ -39,11 +39,15 @@ int check_illegal(c_data &cur_data)
 	//      - LMUL != m8 (2*LMUL must be valid)
 	// vd and vs1 are scalar operands (lmul_m1), no alignment/overlap checks needed.
 	// vd can overlap all source operands including mask register.
-	ValidationConfig config = { .check_align = true, .check_vstart = true };
+	ValidationConfig config = {
+		.check_align = true,
+		.check_vstart = true,
+		.check_source_eew = true,
+	};
 	int illegal = !(VectorRegValidator::validate(
 			      VregOperand::none(),
 			      {
-				      VregOperand::none(),
+				      VregOperand::scalar_pow(vs1, 1),
 				      VregOperand::one_pow(vs2),
 			      },
 			      vm_bit, config)) ||

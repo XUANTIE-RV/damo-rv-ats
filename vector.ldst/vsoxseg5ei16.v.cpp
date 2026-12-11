@@ -52,15 +52,19 @@ int check_illegal(c_data &cur_data)
 
 	int index_eew_ratio = (int)sew_e16 - (int)vector_cfg.sew;
 
+	int vm_bit = cur_data.map_reg_index["vm"];
+
 	ValidationConfig config = {
 		.check_align = true,
 		.check_overlap = false,
 		.check_vm = false,
+		.check_source_eew = true,
+		.dst_is_read = true,
 	};
 
 	int illegal = !(VectorRegValidator::validate(
 		VregOperand::one_pow(vs3),
-		{ VregOperand::custom(vs2, index_eew_ratio) }, 0, config));
+		{ VregOperand::custom(vs2, index_eew_ratio) }, vm_bit, config));
 
 	print_illegal_status(illegal);
 	return illegal;

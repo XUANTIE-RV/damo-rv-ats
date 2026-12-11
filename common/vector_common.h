@@ -1555,6 +1555,11 @@ struct VregOperand {
 	int idx; //(0,31),-1 is disable
 	int emul_ratio; //operate to vector_cfg.lmul, 0=1x, 1=2x, -1=0.5x, 2=4x, etc.
 	bool scalar_elem = false; //only element 0 of this register is read
+	/* Read at EEW=1 rather than at SEW<<emul_ratio, i.e. the operand is a
+	 * mask.  Two mask reads share one EEW so they never conflict with each
+	 * other, but a mask read conflicts with any overlapping non-mask read
+	 * (SPEC norm:vreg_source_eew_rsv). */
+	bool mask_operand = false;
 
 	static VregOperand none()
 	{
@@ -1591,8 +1596,16 @@ struct VregOperand {
 	static VregOperand mask_dest(int idx)
 	{
 		if (vector_cfg.lmul < 4)
-			return { idx, -(int)vector_cfg.lmul };
-		return { idx, 8 - (int)vector_cfg.lmul };
+			return { idx, -(int)vector_cfg.lmul, false, true };
+		return { idx, 8 - (int)vector_cfg.lmul, false, true };
+	}
+	/* A source operand read as a mask, i.e. at EEW=1 (vmsbf.m and friends
+	 * take a mask register as input).  emul_ratio deliberately stays at 1x so
+	 * the alignment and overlap checks see exactly what one_pow() gave them;
+	 * only the EEW used by norm:vreg_source_eew_rsv differs. */
+	static VregOperand mask_src(int idx)
+	{
+		return { idx, 0, false, true };
 	}
 	static VregOperand custom(int idx, int emul_ratio)
 	{
@@ -1610,6 +1623,14 @@ struct VregOperand {
 	{
 		return { idx, 0, true };
 	}
+	/* Scalar element read at an EEW that is emul_ratio steps from SEW, e.g.
+	 * the 2*SEW accumulator operand vs1 of a widening reduction.  Keeps
+	 * scalar_elem so the alignment/range checks still skip it (only element
+	 * 0 is read) while norm:vreg_source_eew_rsv sees its true EEW. */
+	static VregOperand scalar_pow(int idx, int emul_ratio)
+	{
+		return { idx, emul_ratio, true };
+	}
 };
 
 enum class ArchConstraint { NONE, WIDEN, NARROW };
@@ -1626,6 +1647,30 @@ struct ValidationConfig {
 	std::function<bool(const std::optional<VregOperand> &,
 			   const std::vector<VregOperand> &)>
 		custom_checker = nullptr;
+
+	/* Whether vm=0 actually predicates the instruction.  vadc/vsbc are
+	 * encoded with vm=0 but operate on and write back all body elements - v0
+	 * is their carry/borrow input, not a mask (SPEC
+	 * norm:vadc_vsbc_masked_write_all_elem) - so they contribute no EEW=1
+	 * mask read.  Their own reserved condition is vd==v0
+	 * (norm:vadc_vsbc_vd_v0_rsv), already covered by the destination check.
+	 * Declared before the source-EEW flags below so existing designated
+	 * initializers that stop at .predicated stay in declaration order. */
+	bool predicated = true;
+
+	/* Independently enable the norm:vreg_source_eew_rsv source-EEW check
+	 * without also turning on check_vm's destination-vs-v0 (is_legal_vm)
+	 * rule.  Reductions and indexed stores must apply the source-EEW
+	 * reservation but have no vector destination to guard: their scalar or
+	 * source operands would otherwise be rejected by is_legal_vm, which for
+	 * a macro-off RVV1.0-only target would be wrong. */
+	bool check_source_eew = false;
+
+	/* The destination register group is also READ back before it is written
+	 * (an accumulate/MAC).  norm:vreg_source_eew_rsv must then treat dst as
+	 * a read at its own EEW, so a widening MAC whose 2*SEW accumulator
+	 * group overlaps a SEW source register is reserved. */
+	bool dst_is_read = false;
 };
 
 namespace Presets
@@ -1639,6 +1684,15 @@ static const ValidationConfig WIDEN = { .check_align = true,
 					.check_vm = true,
 					.arch_constraint =
 						ArchConstraint::WIDEN };
+
+/* Widening accumulate/MAC: WIDEN plus dst_is_read, because the destination is
+ * read back as the accumulator at 2*SEW, so norm:vreg_source_eew_rsv has to
+ * include it in the read set to catch a 2*SEW-vs-SEW overlap with vs1/vs2. */
+static const ValidationConfig WIDEN_ACC = [] {
+	ValidationConfig c = WIDEN;
+	c.dst_is_read = true;
+	return c;
+}();
 
 static const ValidationConfig NARROW = { .check_align = true,
 					 .check_overlap = true,
@@ -1654,6 +1708,72 @@ static const ValidationConfig GATHER = { .check_align = true,
 
 class VectorRegValidator {
     public:
+	/* SPEC norm:vreg_source_eew_rsv: an encoding is reserved if one vector
+	 * register would be read at two or more different EEWs by the same
+	 * instruction.  A predicated instruction (vm=0) reads v0 as its mask at
+	 * EEW=1 and every other operand is read at SEW<<emul_ratio, so the test
+	 * reduces to "different EEW and overlapping register range" - which also
+	 * covers a source pair whose EEWs differ, e.g. the .wv forms and the
+	 * EEW=16 indices of vrgatherei16.  Mask operands are EEW=1 too, so they
+	 * coexist with the predication mask instead of conflicting with it.
+	 * Non-predicated instructions contribute no mask read, and the
+	 * destination is written rather than read so it takes no part here; its
+	 * own overlap rules live in check_overlap below. */
+	static bool
+	check_source_eew_conflict(const ValidationConfig &config, int vm_bit,
+				  const std::optional<VregOperand> &dst,
+				  const std::vector<VregOperand> &sources)
+	{
+		struct Read {
+			int idx;
+			int size;
+			int ratio;
+			bool mask;
+		};
+		std::vector<Read> reads;
+
+		if (config.predicated && vm_bit == 0)
+			reads.push_back({ 0, 1, 0, true });
+
+		/* An accumulate/MAC reads its destination back at the
+		 * destination EEW before writing it, so dst joins the read set
+		 * (norm:vreg_source_eew_rsv). */
+		if (config.dst_is_read && dst.has_value() && dst->idx != -1)
+			reads.push_back({ dst->idx,
+					  get_reg_group_count(vector_cfg.lmul,
+							      dst->emul_ratio),
+					  dst->emul_ratio, dst->mask_operand });
+
+		for (const auto &src : sources) {
+			if (src.idx == -1)
+				continue;
+			/* A scalar-element operand reads element 0 of a single
+			 * register, so its overlap extent is one register even
+			 * when its EEW (emul_ratio) is wider - e.g. the 2*SEW
+			 * accumulator vs1 of a widening reduction. */
+			int size = 1;
+			if (!src.scalar_elem)
+				size = get_reg_group_count(vector_cfg.lmul,
+							   src.emul_ratio);
+			reads.push_back({ src.idx, size, src.emul_ratio,
+					  src.mask_operand });
+		}
+
+		for (size_t i = 0; i < reads.size(); ++i) {
+			for (size_t j = i + 1; j < reads.size(); ++j) {
+				const Read &a = reads[i];
+				const Read &b = reads[j];
+				bool same_eew = a.mask == b.mask &&
+						(a.mask || a.ratio == b.ratio);
+				if (same_eew)
+					continue;
+				if (is_overlapped(a.idx, a.size, b.idx, b.size))
+					return false;
+			}
+		}
+		return true;
+	}
+
 	static bool validate(const std::optional<VregOperand> &dst,
 			     const std::vector<VregOperand> &sources,
 			     int vm_bit, ValidationConfig config)
@@ -1667,6 +1787,21 @@ class VectorRegValidator {
 					return false;
 			}
 		}
+		/* Post-RVV1.0 clarification norm:vreg_source_eew_rsv, off
+		 * unless VREG_SOURCE_EEW_RSV is defined.  The ratified RVV 1.0
+		 * text reserves only the destination overlap with v0, which is
+		 * the check_vm rule above.  The source-EEW reservation is a
+		 * separate concern, so it also runs for callers that opt in
+		 * through check_source_eew without a destination to guard
+		 * (reductions, indexed stores).  A build opts into the whole
+		 * rule via CXXFLAGS; see README "Build Option:
+		 * VREG_SOURCE_EEW_RSV". */
+#ifdef VREG_SOURCE_EEW_RSV
+		bool eew_guard = config.check_vm || config.check_source_eew;
+		if (eew_guard &&
+		    !check_source_eew_conflict(config, vm_bit, dst, sources))
+			return false;
+#endif
 
 		if (!check_arch_constraints(config, dst, sources))
 			return false;

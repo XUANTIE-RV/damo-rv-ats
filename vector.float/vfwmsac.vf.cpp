@@ -28,7 +28,7 @@ int check_illegal(c_data &cur_data)
 	int illegal =
 		!(VectorRegValidator::validate(VregOperand::two_pow(vd),
 					       { VregOperand::one_pow(vs2) },
-					       vm_bit, Presets::WIDEN)) ||
+					       vm_bit, Presets::WIDEN_ACC)) ||
 		(vd == vs2);
 	print_illegal_status(illegal);
 	return illegal;
