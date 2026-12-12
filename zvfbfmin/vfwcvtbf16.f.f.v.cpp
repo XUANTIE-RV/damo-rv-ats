@@ -3,11 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../common/v_common.h"
+#include "../common/vector_common.h"
 
 // vfwcvtbf16.f.f.v: widening convert BF16 -> FP32 (Zvfbfmin extension).
 // Encoding shares the VFUNARY0 funct6 (0x12) and OPFVV funct3 with the
 // generic vfwcvt.f.f.v, but uses the dedicated vs1 selector 0x0D (01101).
+// fflags are asserted: the widening is exact and the spec lists only
+// "Invalid" -- sNaN -> NV, every other class (incl. qNaN) raises nothing;
+// sticky-OR over active elements plus a randomly pre-accrued pattern.
+static uint64_t g_fflags_gold = 0;
+
 const std::vector<InstField> vop_inst_fields = {
 	{ 31, 26, 0x12, true, RegClass::NotReg, "funct6" },
 	{ 25, 25, 0x00, false, RegClass::NotReg, "vm" },
@@ -36,6 +41,7 @@ int check_illegal(c_data &cur_data)
 
 template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 {
+	g_fflags_gold = 0;
 	int vm_bit = cur_data.map_reg_index["vm"];
 
 	Ts2 *vs2_data = static_cast<Ts2 *>(
@@ -64,6 +70,8 @@ template <typename Ts2, typename Td> int run_self_result(c_data &cur_data)
 		// vfwcvtbf16.f.f.v: BF16 -> FP32, the conversion is exact.
 		if (vs2_data[j].m_is_nan()) {
 			// Any NaN (sNaN or qNaN) -> canonical NaN in FP32.
+			if (vs2_data[j].m_is_snan())
+				g_fflags_gold |= NV_FLAG;
 			Td cnan;
 			cnan.m_set_exp((1ull << cnan.exp_bit) - 1);
 			cnan.m_set_man(1ull << (cnan.man_bit - 1));
@@ -83,7 +91,15 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 {
 	cur_data.set_value_from_inst(vop_inst_fields, vector_cfg.inst);
 
+	uint64_t fflags_preset = 0;
 	if (random_mode) {
+		/* ~half the iterations pre-accrue a nonzero sticky pattern
+		 * to prove the instruction preserves previously accrued
+		 * flags; the rest clear fflags before the tested word. */
+		fflags_preset = (get_rand_bound<int>(0, 1) == 0) ?
+					get_rand_bound<int>(1, 31) :
+					0;
+		cur_cfg.CSR["fflags"] = fflags_preset;
 		cur_data.register_type_with_random<Ts2>("vs2", vector_cfg.len);
 		cur_data.register_type_with_random<Td>("vd", vector_cfg.len);
 		if (!cur_data.map_reg_index["vm"])
@@ -97,13 +113,16 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		}
 	} else {
 		cur_data.set_value_from_cfg(cur_cfg);
+		fflags_preset = cur_cfg.CSR.count("fflags") ?
+					cur_cfg.CSR.at("fflags") :
+					0;
 	}
 
 	global_flag_ptr->illegal = check_illegal(cur_data);
 
 	std::vector<uint32_t> insts;
 	save_context(insts);
-	vzero_all(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<Td, Ts2, uint8_t>(
 		insts, cur_data, { "vd", "vs2", "vm" },
@@ -115,12 +134,14 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ lmul_pow(vector_cfg.lmul, 1), vector_cfg.lmul, lmul_m1 },
 		{ vector_cfg.len, vector_cfg.len, vlenb });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
+	csrrw(insts, CSR_FFLAGS, fflags_preset);
 
 	insts.push_back(vector_cfg.inst);
+	int fflags_slot = fflags_readback(insts);
 
 	store_multi_afterinst_vector<Td>(insts, cur_data, { "vd" },
 					 { lmul_pow(vector_cfg.lmul, 1) },
@@ -142,9 +163,15 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ vector_cfg.len, vector_cfg.len, vlenb });
 
 	run_self_result<Ts2, Td>(cur_data);
+	relax_agnostic<Td>(
+		cur_data, "vd", vector_cfg.len,
+		vreg_overlap_forced_agnostic(cur_data.map_reg_index["vd"], 1,
+					     cur_data.map_reg_index["vs2"], 0));
 
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });
+	is_error |= check_fflags(cur_data, fflags_slot,
+				 (uint64_t)fflags_preset | g_fflags_gold);
 	if (is_error) {
 		DEBUG << std::hex << json(cur_data).dump(4) << std::endl;
 		if (early_stop)

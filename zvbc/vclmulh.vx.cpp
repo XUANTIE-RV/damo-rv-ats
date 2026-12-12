@@ -3,8 +3,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "../common/v_common.h"
+#include "../common/vector_common.h"
 
+// vclmulh.vx (Zvbc only): vector-scalar carryless multiply, high half. The
+// scalar multiplier comes from integer register rs1. This set assumes a DUT that
+// implements Zvbc but *not* Zvbc32e, so SEW=64 is the only legal element width
+// and SEW=8/16/32 are Reserved Encodings that must trap.
 const std::vector<InstField> vop_inst_fields = {
 	{ 31, 26, 0x0d, true, RegClass::NotReg, "funct6" },
 	{ 25, 25, 0x00, false, RegClass::NotReg, "vm" },
@@ -125,7 +129,7 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 	std::vector<uint32_t> insts;
 
 	save_context(insts);
-	vzero_all(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<Td, Ts2, uint8_t>(
 		insts, cur_data, { "vd", "vs2", "vm" },
@@ -141,8 +145,8 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ vector_cfg.lmul, vector_cfg.lmul, lmul_m1 },
 		{ vector_cfg.len, vector_cfg.len, vlenb });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -167,6 +171,7 @@ int per_run(int it, c_cfg &cur_cfg, c_data &cur_data)
 		{ 1, vector_cfg.len, vector_cfg.len, vlenb });
 
 	run_self_result<Ts1, Ts2, Td>(cur_data);
+	relax_agnostic<Td>(cur_data, "vd", vector_cfg.len);
 
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });
@@ -213,9 +218,8 @@ int main(int argc, char *argv[])
 				it, cur_cfg, cur_data);
 			break;
 		case sew_e32:
-			// Zvbc32e not include
-			// has_error = per_run<uint32_t, uint32_t, uint32_t>(
-			//	it, cur_cfg, cur_data);
+			has_error = per_run<uint32_t, uint32_t, uint32_t>(
+				it, cur_cfg, cur_data);
 			break;
 		case sew_e64:
 			has_error = per_run<uint64_t, uint64_t, uint64_t>(

@@ -7,6 +7,13 @@ UNAME_M := $(shell uname -m)
 
 COMPILER ?= gcc
 
+# Toolchain prefix. Override for other prefixes, e.g. the Debian/Ubuntu
+# `make CROSS_COMPILE=riscv64-linux-gnu-`, or `make CROSS_COMPILE=` for a
+# native build on a RISC-V host.
+CROSS_COMPILE ?= riscv64-unknown-linux-gnu-
+QEMU_BIN ?= qemu-riscv${xlen}
+QEMU_CPU ?=
+
 ifeq ($(COMPILER),clang)
 CC := $(CROSS_COMPILE)clang
 CXX := $(CROSS_COMPILE)clang++
@@ -17,7 +24,20 @@ endif
 
 CFLAGS := -march=rv$(xlen)gcv_zvknhb -static -Os -ffunction-sections -fdata-sections -I../common -I../thirdparty -std=c++17
 CXXFLAGS := -march=rv$(xlen)gcv_zvknhb -mabi=${abi} -static -Os -ffunction-sections -fdata-sections -I../common -I../thirdparty -std=c++17
+
+# Pin vstart=0 by default: non-zero vstart may legally trap (SPEC
+# norm:vstart_vtype_dep); vector.ldst keeps randomized vstart.  Override via
+# VSTART_MODE_DEFAULT in common/framework.h.
+CXXFLAGS += -DVSTART_MODE_DEFAULT=\"zero\"
 LDFLAGS := -Wl,--gc-sections
+
+# Post-RVV1.0 clarification (norm:vreg_source_EEW_rsv): a masked instruction
+# reads v0 at EEW=1, so it may not also read v0 as a source operand (vs1/vs2).
+# Off by default; enable with `make VREG_SOURCE_EEW_RSV=1`.  See README
+# "Build Option: VREG_SOURCE_EEW_RSV".
+ifdef VREG_SOURCE_EEW_RSV
+CXXFLAGS += -DVREG_SOURCE_EEW_RSV
+endif
 
 ifdef DEBUG
 CFLAGS += -O0 -g
@@ -35,21 +55,53 @@ EXE_CPP := $(patsubst %.cpp,%.elf,$(SRC_CPP))
 QEMU := $(patsubst %.cpp, %.qemu, $(SRC_CPP))
 TEST := $(patsubst %.cpp, %.test, $(SRC_CPP))
 
+# Extra arguments injected verbatim into every test-ELF invocation for the qemu
+# and test targets. Empty by default (injects nothing); override on the command
+# line, e.g. `make qemu TEST_ARGS="--runtime 5000 --data"` or
+# `make test TEST_ARGS="--abc 123 --xyz 456"`.
+TEST_ARGS ?=
+
 all: $(EXE_CPP)
 
 %.elf: %.cpp
 		$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $<
 
-qemu: $(EXE_CPP) $(QEMU)
+qemu: $(EXE_CPP)
+	@pass=0; fail=0; failed=""; \
+	for elf in $(EXE_CPP); do \
+		cmd="${QEMU_BIN} $(if $(QEMU_CPU),-cpu $(QEMU_CPU),) $$elf $(TEST_ARGS)"; \
+		echo "==== $$cmd ===="; \
+		if $$cmd; then \
+			pass=$$((pass + 1)); \
+		else \
+			fail=$$((fail + 1)); failed="$$failed $$elf"; \
+		fi; \
+	done; \
+	echo "========================================"; \
+	echo "total: $$((pass + fail))  passed: $$pass  failed: $$fail"; \
+	if [ "$$fail" -ne 0 ]; then \
+		echo "FAILED:"; for f in $$failed; do echo "  $$f"; done; \
+		exit 1; \
+	fi
 
-%.qemu:%.elf
-	qemu-riscv${xlen} $<
-
-test: $(EXE_CPP) $(TEST)
-
-%.test:%.elf
+test: $(EXE_CPP)
 ifneq ($(findstring riscv,$(UNAME_M)),)
-	./$<
+	@pass=0; fail=0; failed=""; \
+	for elf in $(EXE_CPP); do \
+		cmd="./$$elf $(TEST_ARGS)"; \
+		echo "==== $$cmd ===="; \
+		if $$cmd; then \
+			pass=$$((pass + 1)); \
+		else \
+			fail=$$((fail + 1)); failed="$$failed $$elf"; \
+		fi; \
+	done; \
+	echo "========================================"; \
+	echo "total: $$((pass + fail))  passed: $$pass  failed: $$fail"; \
+	if [ "$$fail" -ne 0 ]; then \
+		echo "FAILED:"; for f in $$failed; do echo "  $$f"; done; \
+		exit 1; \
+	fi
 else
 	$(error Please run the tests on a RISC-V platform)
 endif
@@ -135,8 +187,11 @@ baremetal-sail: $(BM_SAIL)
 	 else echo "  [FAIL] $<"; fi
 
 clean:
-	rm -f *.o $(EXE_CPP) *.data *.bin
+	rm -f *.o $(EXE_CPP) *.bin
 	rm -f *.baremetal.elf *.baremetal.asm *.baremetal.c *.baremetal.ld *.baremetal.mk *.baremetal_entry.S
+
+cleandata:
+	rm -f *.data
 
 help:
 	@echo "Available targets:"
@@ -161,4 +216,4 @@ help:
 	@echo "  make baremetal-run CASE=vsha2ms.vv"
 	@echo "  make -j8 baremetal-compile"
 
-.PHONY: help clean test baremetal-generate baremetal-compile baremetal-run baremetal-sail
+.PHONY: help clean test baremetal-generate baremetal-compile baremetal-run baremetal-sail cleandata

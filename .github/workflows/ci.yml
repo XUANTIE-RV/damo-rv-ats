@@ -130,7 +130,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [vx, vf, vls]
+        suite: [vector.int, vector.float, vector.ldst, zvbb, zvbc, zvkg, zvkned, zvknh, zvksed, zvksh, zvfbfmin, zvfbfwma]
 
     steps:
       - name: Checkout code
@@ -157,11 +157,14 @@ jobs:
           echo "${GITHUB_WORKSPACE}/.toolchain/bin" >> "$GITHUB_PATH"
           echo "${GITHUB_WORKSPACE}/.qemu/bin" >> "$GITHUB_PATH"
 
+#     Upstream QEMU enforces the post-RVV1.0 clarification norm:vreg_source_EEW_rsv
+#     and offers no option to relax it, so the suites below are built with
+#     VREG_SOURCE_EEW_RSV=1; the local default is off.  See README.
       - name: Build ${{ matrix.suite }}
         working-directory: ${{ github.workspace }}/${{ matrix.suite }}
         run: |
           make clean
-          make -j"$(nproc)"
+          make -j"$(nproc)" VREG_SOURCE_EEW_RSV=1
 
       # shell: bash selects 'bash -eo pipefail', so the tee below cannot mask a
       # failing 'make qemu'; the default step shell has no pipefail.

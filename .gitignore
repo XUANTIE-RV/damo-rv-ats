@@ -7,3 +7,5 @@ __pycache__
 *.rvvi
 *.trace
 *.log
+*.tar
+*.tar.gz

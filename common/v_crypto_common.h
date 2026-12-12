@@ -6,7 +6,7 @@
 #ifndef __v_crypto_common__
 #define __v_crypto_common__
 
-#include "v_common.h"
+#include "vector_common.h"
 
 #include <array>
 
@@ -28,6 +28,31 @@ static inline uint32_t crypto_rev8_32(uint32_t x)
 {
 	return ((x & 0x000000ffu) << 24) | ((x & 0x0000ff00u) << 8) |
 	       ((x & 0x00ff0000u) >> 8) | ((x & 0xff000000u) >> 24);
+}
+
+//vmacc54 family: 54-bit unsigned multiply-accumulate over 64-bit elements.
+//Both operands are truncated to their low 54 bits and multiplied into a 108-bit
+//product; either the low or the high 54 bits of that product are then added to the
+//64-bit element of vd, wrapping at 64 bits. vxrm/vxsat take no part in it.
+static const uint64_t crypto_macc54_mask = (1ull << 54) - 1;
+
+static inline unsigned __int128 crypto_macc54_product(uint64_t a, uint64_t b)
+{
+	return (unsigned __int128)(a & crypto_macc54_mask) *
+	       (unsigned __int128)(b & crypto_macc54_mask);
+}
+
+//acc + the low 54 bits of the 108-bit product (the vmacc54l.* forms)
+static inline uint64_t crypto_macc54_lo(uint64_t acc, uint64_t a, uint64_t b)
+{
+	return acc +
+	       (uint64_t)(crypto_macc54_product(a, b) & crypto_macc54_mask);
+}
+
+//acc + the high 54 bits of the 108-bit product (the vmacc54h.* forms)
+static inline uint64_t crypto_macc54_hi(uint64_t acc, uint64_t a, uint64_t b)
+{
+	return acc + (uint64_t)(crypto_macc54_product(a, b) >> 54);
 }
 
 //Calculate how many bits a vector register group can actually hold under the current LMUL.
@@ -123,6 +148,7 @@ int crypto_per_run_vd_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 
 	std::vector<uint32_t> insts;
 	save_context(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<Td, Td>(insts, cur_data, { "vd", "vs2" },
 				  { vector_cfg.lmul, vector_cfg.lmul },
@@ -131,8 +157,8 @@ int crypto_per_run_vd_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 					   { vector_cfg.lmul, vector_cfg.lmul },
 					   { vector_cfg.len, vector_cfg.len });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -157,7 +183,8 @@ int crypto_per_run_vd_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });
 	if (is_error) {
-		DEBUG << std::hex << json(cur_data).dump(4) << std::endl;
+		DEBUG << std::hex << json(cur_data).dump(4) << std::dec
+		      << std::endl;
 		if (early_stop)
 			return 1;
 	}
@@ -189,6 +216,7 @@ int crypto_per_run_vd_scalar_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 
 	std::vector<uint32_t> insts;
 	save_context(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<Td, Td>(insts, cur_data, { "vd", "vs2" },
 				  { vector_cfg.lmul, lmul_m1 },
@@ -197,8 +225,8 @@ int crypto_per_run_vd_scalar_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 					   { vector_cfg.lmul, lmul_m1 },
 					   { vector_cfg.len, scalar_len });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -223,7 +251,8 @@ int crypto_per_run_vd_scalar_vs2(int it, c_cfg &cur_cfg, c_data &cur_data,
 	int is_error =
 		check_multi_error<Td>(cur_data, { "vd" }, { vector_cfg.len });
 	if (is_error) {
-		DEBUG << std::hex << json(cur_data).dump(4) << std::endl;
+		DEBUG << std::hex << json(cur_data).dump(4) << std::dec
+		      << std::endl;
 		if (early_stop)
 			return 1;
 	}
@@ -256,6 +285,7 @@ int crypto_per_run_vd_vs2_vs1(int it, c_cfg &cur_cfg, c_data &cur_data,
 
 	std::vector<uint32_t> insts;
 	save_context(insts);
+	vreg_initialize(insts);
 
 	load_multi_vector<T, T, T>(
 		insts, cur_data, { "vd", "vs2", "vs1" },
@@ -266,8 +296,8 @@ int crypto_per_run_vd_vs2_vs1(int it, c_cfg &cur_cfg, c_data &cur_data,
 		{ vector_cfg.lmul, vector_cfg.lmul, vector_cfg.lmul },
 		{ vector_cfg.len, vector_cfg.len, vector_cfg.len });
 
-	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew,
-			 vector_cfg.len);
+	vsetvli_lmul_sew(insts, vector_cfg.lmul, vector_cfg.sew, vector_cfg.len,
+			 vector_cfg.vma, vector_cfg.vta);
 	csrrw(insts, CSR_VSTART, vector_cfg.vstart);
 	csrrw(insts, CSR_VXRM, vector_cfg.vxrm);
 
@@ -293,7 +323,8 @@ int crypto_per_run_vd_vs2_vs1(int it, c_cfg &cur_cfg, c_data &cur_data,
 	int is_error =
 		check_multi_error<T>(cur_data, { "vd" }, { vector_cfg.len });
 	if (is_error) {
-		DEBUG << std::hex << json(cur_data).dump(4) << std::endl;
+		DEBUG << std::hex << json(cur_data).dump(4) << std::dec
+		      << std::endl;
 		if (early_stop)
 			return 1;
 	}
