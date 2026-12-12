@@ -29,9 +29,7 @@ COMPILER ?= gcc
 # native build on a RISC-V host.
 CROSS_COMPILE ?= riscv64-unknown-linux-gnu-
 QEMU_BIN ?= qemu-riscv${xlen}
-
-# DUT assumption for this set: Zvbc present, Zvbc32e absent.
-QEMU_CPU ?= rv$(xlen),v=true,zvbc=true,zvbc32e=false
+QEMU_CPU ?=
 
 ifeq ($(COMPILER),clang)
 CC := $(CROSS_COMPILE)clang
