@@ -1,11 +1,26 @@
 # RISC-V unprivileged extension test framework CI
 #
-# Builds and runs the three standard RVV suites under QEMU user mode, doing
-# exactly what a developer does locally:
+# Two groups of jobs build and run the same suites under QEMU user mode, from
+# the same ELFs, but with different stimulus:
 #
-#     cd <suite> && make clean && make -j && make qemu
+#   * vector-test - fuzzing.  Every iteration draws a fresh random
+#     configuration, which is exactly what a developer gets locally with
 #
-# 'make qemu' prints a per-suite "total / passed / failed" summary and exits
+#         cd <suite> && make clean && make -j && make qemu
+#
+#     Which corner of the SPEC a given run reaches varies from run to run, so
+#     a green job means the sampled space was clean.
+#
+#   * data-replay - deterministic coverpoint replay.  'make data' expands the
+#     coverpoint matrix under COVERPOINTS/ into one <inst>.cpp.data per case,
+#     then
+#
+#         make qemu TEST_ARGS="--data"
+#
+#     replays those files instead of randomising.  The stimulus is identical on
+#     every run, so a failure is reproducible from the uploaded log alone.
+#
+# Both groups print a per-suite "total / passed / failed" summary and exit
 # non-zero as soon as a case mismatches its SPEC-derived golden model, so a
 # green job means every case of that suite passed.
 #
@@ -118,9 +133,10 @@ jobs:
         run: bash .github/scripts/smoke-test.sh
 
   # --------------------------------------------------------------------
-  # One job per suite, so the three builds/runs proceed in parallel and a
-  # failure is attributable to a single suite.  'make -j' builds one ELF
-  # per .cpp with no shared intermediates, so a parallel build is safe.
+  # Fuzzing group: one job per suite, so the builds/runs proceed in
+  # parallel and a failure is attributable to a single suite.  'make -j'
+  # builds one ELF per .cpp with no shared intermediates, so a parallel
+  # build is safe.  Each ELF then randomises its own stimulus.
   # --------------------------------------------------------------------
   vector-test:
     name: ${{ matrix.suite }}
@@ -179,5 +195,106 @@ jobs:
         with:
           name: ${{ matrix.suite }}-qemu-log
           path: ${{ matrix.suite }}.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # --------------------------------------------------------------------
+  # Coverpoint replay group: the same suites and the same ELFs as above,
+  # but driven by pre-generated stimulus instead of the fuzzer.
+  #
+  #     make data                     # expand COVERPOINTS/<matrix>.csv
+  #     make qemu TEST_ARGS="--data"  # replay <inst>.cpp.data verbatim
+  #
+  # 'make data' turns the coverpoint matrix of the suite into one
+  # <inst>.cpp.data holding every case the matrix declares - the special
+  # operand values and the SEW / LMUL / vl combinations that random fuzzing
+  # almost never reaches.  '--data' switches each ELF from randomising to
+  # replaying its own file, and with no '--runtime' alongside it the whole
+  # file is replayed.
+  #
+  # The generated data is tied to VLEN: vl choices, mask patterns and VLMAX
+  # are all derived from it.  The suite Makefiles default to VLEN=128, which
+  # is what QEMU user mode's 'max' CPU model reports here, so generation and
+  # replay agree with no override needed.  A wider target would need
+  # 'make data VLEN=256' and a matching QEMU -cpu.
+  #
+  # The generator is plain Python 3 from the runner image; it needs neither
+  # the cross toolchain nor QEMU, but it runs after the build so that a
+  # compile error is still reported by this group.
+  # --------------------------------------------------------------------
+  data-replay:
+    name: ${{ matrix.suite }} (coverpoint replay)
+    needs: setup-tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [vector.int, vector.float, vector.ldst, zvbb, zvbc, zvkg, zvkned, zvknh, zvksed, zvksh, zvfbfmin, zvfbfwma]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Restore toolchain cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.toolchain
+          key: riscv-toolchain-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-toolchain.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Restore QEMU cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/.qemu
+          key: qemu-${{ env.CACHE_VERSION }}-ubuntu-24.04-${{ hashFiles('.github/scripts/install-qemu.sh') }}
+          fail-on-cache-miss: true
+
+      - name: Add tools to PATH
+        run: |
+          echo "${GITHUB_WORKSPACE}/.toolchain/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/.qemu/bin" >> "$GITHUB_PATH"
+
+      # Same VREG_SOURCE_EEW_RSV=1 as the fuzzing group: the golden model must
+      # judge the replayed encodings by the same norm:vreg_source_EEW_rsv rule
+      # that upstream QEMU enforces unconditionally.
+      - name: Build ${{ matrix.suite }}
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: |
+          make clean
+          make -j"$(nproc)" VREG_SOURCE_EEW_RSV=1
+
+      - name: Generate coverpoint data for ${{ matrix.suite }}
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: make -j"$(nproc)" data
+
+      # A .data file that was never generated does not skip its ELF, it makes
+      # that one ELF fail on a JSON read error, so compare the two counts
+      # before replaying: a partially generated set must not be mistaken for a
+      # passing one, and an empty suite must not pass vacuously.
+      - name: Check every case of ${{ matrix.suite }} has data
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: |
+          cases=$(ls -1 *.cpp 2>/dev/null | wc -l)
+          data=$(ls -1 *.cpp.data 2>/dev/null | wc -l)
+          echo "cases: $cases  generated data: $data"
+          [ "$cases" -gt 0 ]
+          [ "$cases" -eq "$data" ]
+
+      # shell: bash selects 'bash -eo pipefail', so the tee below cannot mask a
+      # failing 'make qemu'; the default step shell has no pipefail.
+      - name: Replay ${{ matrix.suite }} data under QEMU
+        shell: bash
+        working-directory: ${{ github.workspace }}/${{ matrix.suite }}
+        run: make qemu TEST_ARGS="--data" 2>&1 | tee "${GITHUB_WORKSPACE}/${{ matrix.suite }}-data.log"
+
+      - name: Upload replay run log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.suite }}-data-replay-log
+          path: ${{ matrix.suite }}-data.log
           retention-days: 14
           if-no-files-found: ignore

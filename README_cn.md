@@ -86,6 +86,8 @@ damo-rv-ats/
 │   └── baremetal_gen.h       # 在模糊测试过程中记录语义并生成独立裸机程序
 ├── thirdparty/               # argparse.hpp、json.hpp（nlohmann/json）
 ├── NORM/                     # V 扩展 normative rules 参考与规则-覆盖点映射
+├── COVERPOINTS/              # 覆盖点矩阵（CSV）：每行一条指令，每列一个覆盖点
+├── scripts/                  # 覆盖点数据生成器（gen_coverpoint_data.py + coverpoint/ 包）
 ├── vector.int/ vector.float/ vector.ldst/              # RVV 1.0 基础扩展测试用例（vector.float/ 同时覆盖 Zvfh/Zvfhmin）
 ├── zvfbfmin/ zvfbfwma/       # 向量 BF16 浮点扩展测试用例
 ├── zvbb/ zvbc/               # 向量位操作扩展测试用例
@@ -229,6 +231,102 @@ qemu-riscv64 vector.int/vadd.vv.elf --runtime 10000 --early-stop --log-level INF
   }
 ]
 ```
+
+---
+
+## 覆盖点数据生成（`make data`）
+
+`--record` 录制的 `.data` 是随机激励的一次快照：它复现的是"跑过什么"，并不保证覆盖到边界。
+`make data` 走的是另一条路——由 `COVERPOINTS/` 下的覆盖点矩阵驱动，为每条指令**系统性构造**确定性激励，让矩阵中标记的每一个覆盖点都被打到，尤其是随机模式极难命中的特殊值与配置组合。
+
+### 目的
+
+**一、确定激励。** 同一份 `.data` 在任意机器上重放完全相同的指令编码、CSR、寄存器编号与操作数值，因此回归结果可比、失败可复现；生成时加 `--seed`，连随机填充部分也可复现。
+
+**二、覆盖所有特殊值。** 边值不靠"多跑几轮碰运气"，而是按矩阵逐列枚举：
+
+| 维度 | 生成的激励 |
+|------|-----------|
+| 寄存器编号 | `vd`/`vs2`/`vs1`/`rs1`/`rd`/`vs3`/`rs2` 逐个扫描全部合法编号，并按 EMUL（不是 LMUL）对齐 |
+| 寄存器关系 | `vd==vs2`、`vd==vs1`、`vs1==vs2`、三者同编号 |
+| 整数边值 | 每个 SEW 12 项：0、1、2、最小负数及其 +1、最大正数及其 -1、全 1 及其 -1、奇位走行、偶位走行、随机 |
+| 标量 GPR 边值 | XLEN=64 的 18 项，含字边界（`Wmax`/`Wmaxp1`/`W80`/`W7F`）与符号边界 |
+| 浮点边值 | fp16/fp32/fp64 各 13 项（±0、±1、±Inf、±max、最小正规、最小次正规、qNaN、sNaN、随机）；BF16 另用 22 项专用表 |
+| 立即数 | 5 位有符号全 32 值、5 位无符号全 32 值、6 位无符号全 64 值，以及各自的边值子集 |
+| 掩码 pattern | 全 0、全 1、VLMAX-1 个 1、VLMAX/2+1 个 1、随机，并同时发 `vma=0/1` 两种策略 |
+| 元素组位型（向量密码） | 组级别的 全 0 / 全 1 / 奇位走行 / 偶位走行 / 随机，以及逐字节的 16 个采样值 |
+| 配置交叉 | SEW × LMUL × vl（一个元素、中间值、VLMAX）、`vta` × `vma`、`vl=0` |
+| CSR 前置值 | `vxsat` 的 sticky 前置 {0,1} × 本轮是否触发饱和、`frm` 五种舍入模式、`fflags` 预置标志 |
+
+交叉列按笛卡尔积展开，例如 `cr_vs2_vs1_edges` = vs2 边值 × vs1 边值 × 每个合法 SEW。
+
+**三、缺口可核对。** `--report` 把矩阵、生成器与测试集目录三方对账：任何被标记却没有产生激励的列、任何未被识别的操作数类型、任何矩阵行与 `.cpp`/`.cpp.data` 的差集，都会让报告以非零码退出，缺口无法被静默忽略。
+
+### 输入
+
+| 输入 | 作用 |
+|------|------|
+| `COVERPOINTS/<矩阵>.csv` | 唯一的非 Python 输入。每行一条指令，每列一个覆盖点，单元格是该列的变体记号（空 = 不采集） |
+| `scripts/gen_coverpoint_data.py` | 薄 CLI 入口 |
+| `scripts/coverpoint/` | 实现包：`consts.py`（编码与操作数类型集）、`edges.py`（边值表）、`vtype.py`（SEW/LMUL/vl 模型）、`encode.py`（编码器）、`spec.py`（矩阵解析）、`case.py`（用例构造与寄存器挑选）、`coverpoints.py`（族无关生成器）、`generator.py`（列 → 方法路由）、`report.py`（对账）、`families/`（按扩展族注入编码表与族专属生成器） |
+
+访存族另有一处例外：索引形态的内存镜像尺寸逐用例不同，生成时会读取对应的 `vector.ldst/<inst>.cpp` 取权威常量与长度表达式。
+
+### 命令
+
+每个测试集在自己的目录内生成：
+
+```bash
+cd vector.int
+make data                         # 生成该集全部 <inst>.cpp.data
+make data -j8                     # 并行
+make data CASE=vadd.vv            # 只生成一条
+make data VLEN=256                # 目标环境的 VLEN（单位：位），默认 128
+make cleandata                    # 删除已生成的 .data
+
+make qemu TEST_ARGS="--data"      # 用生成的数据回放
+```
+
+顶层 `Makefile` 提供 `cleandata`，但生成要在子目录内执行（顶层 `TARGETS` 不含 `data`）。
+
+跨目录生成或做对账时直接调用入口：
+
+```bash
+# 三方对账：矩阵 vs 生成器 vs 测试集目录
+python3 scripts/gen_coverpoint_data.py --csv COVERPOINTS/Vx.csv --report --set-dir vector.int
+
+python3 scripts/gen_coverpoint_data.py --inst vandn.vv                  # 自动定位所属矩阵
+python3 scripts/gen_coverpoint_data.py --csv COVERPOINTS/Zvkg.csv --all --output-dir zvkg
+python3 scripts/gen_coverpoint_data.py --inst vadd.vv --seed 42 --dry-run   # 只打印每列 case 数
+```
+
+`--inst` / `--all` / `--report` 三选一；`--vlen`（位）与 `--vlenb`（字节）互斥，取值必须是 ≥8 的 2 的幂。
+
+### 已接入的测试集
+
+| 测试集 | 矩阵 | 指令数 | case 数 |
+|--------|------|-------:|--------:|
+| `vector.int` | `Vx.csv` | 213 | 247,858 |
+| `vector.float` | `Vf.csv` | 101 | 68,045 |
+| `vector.ldst` | `Vls.csv` | 310 | 48,015 |
+| `zvbb` | `Zvbb.csv` | 16 | 11,476 |
+| `zvkned` | `Zvkned.csv` | 11 | 2,065 |
+| `zvbc` | `Zvbc.csv` | 4 | 1,736 |
+| `zvfbfwma` | `Zvfbfwma.csv` | 2 | 1,412 |
+| `zvknh` | `Zvknhb.csv` | 3 | 1,185 |
+| `zvkg` | `Zvkg.csv` | 2 | 471 |
+| `zvksed` | `Zvksed.csv` | 3 | 338 |
+| `zvfbfmin` | `Zvfbfmin.csv` | 2 | 285 |
+| `zvksh` | `Zvksh.csv` | 2 | 236 |
+
+case 数为 `VLEN=128` 下的实测值，会随生成器演进而变化，仅供参考量级。`zvknh` 目录由 `Zvknhb.csv` 驱动（它同时含 SEW=32 与 SEW=64 行，`Zvknha.csv` 是其 SEW=32 子集），一份 `.data` 即可覆盖两套采集范围。
+
+### 注意事项
+
+- **数据与 VLEN 强耦合**：vl 取值、掩码 pattern、VLMAX 全部按生成时的 VLEN 推导。换环境必须重新生成（`make data VLEN=256`）；把 128 位数据拿到更宽的机器上回放不会报错，但 `vl==VLMAX` 一类的性质会静默失效。
+- **`--seed` 只影响随机填充**：结构（每条指令发哪些 case、编码与 CSR 取值）是确定的。回放模式下 `.data` 就是全部激励，ELF 侧的 `--seed` 不再改变操作数——要拿独立样本必须重新生成数据。
+- **增量与陈旧**：`%.cpp.data` 的先决条件是生成器脚本与该集矩阵，改动任一个都会触发整集重生成；但**不包含用例 `.cpp`**，所以改了用例的编码字段或 DATA 键集之后，需要手工 `make cleandata && make data`。
+- **怎么判断激励真的有效**：看回放收尾行的 `expect illegal` 计数。ELF 全绿与 0 ERROR 都不能证明覆盖点被采样——预期非法通道会吞掉对齐、EMUL、SEW 一类的配置错误，用例"通过"了但那一格覆盖永远是空的。
 
 ---
 

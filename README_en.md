@@ -86,6 +86,8 @@ damo-rv-ats/
 │   └── baremetal_gen.h       # Records semantics during fuzzing and emits a standalone bare-metal program
 ├── thirdparty/               # argparse.hpp, json.hpp (nlohmann/json)
 ├── NORM/                     # Normative-rule reference for the V extension and rule-to-coverpoint mapping
+├── COVERPOINTS/              # Coverpoint matrices (CSV): one instruction per row, one coverpoint per column
+├── scripts/                  # Coverpoint data generator (gen_coverpoint_data.py + the coverpoint/ package)
 ├── vector.int/ vector.float/ vector.ldst/              # RVV 1.0 base extension test cases (vector.float/ also covers Zvfh/Zvfhmin)
 ├── zvfbfmin/ zvfbfwma/       # Vector BF16 floating-point extension test cases
 ├── zvbb/ zvbc/               # Vector bit-manipulation test cases
@@ -230,6 +232,102 @@ Recorded cases are stored as a JSON array. Each element carries everything neede
   }
 ]
 ```
+
+---
+
+## Coverpoint Data Generation (`make data`)
+
+A `.data` file produced by `--record` is a snapshot of random stimulus: it reproduces what happened to be run, and it does not promise to reach any boundary.
+`make data` takes the other route - it is driven by the coverpoint matrices under `COVERPOINTS/` and **systematically constructs** deterministic stimulus per instruction, so that every coverpoint marked in the matrix is hit, especially the special values and configuration combinations that random fuzzing almost never reaches.
+
+### Purpose
+
+**One, deterministic stimulus.** The same `.data` replays exactly the same instruction encodings, CSRs, register numbers and operand values on any machine, which makes regression results comparable and failures reproducible; add `--seed` at generation time and the random fill becomes reproducible too.
+
+**Two, every special value is covered.** Edge values are enumerated column by column from the matrix rather than left to chance:
+
+| Dimension | Stimulus generated |
+|-----------|--------------------|
+| Register numbers | `vd`/`vs2`/`vs1`/`rs1`/`rd`/`vs3`/`rs2` scanned over every legal index, aligned to EMUL (not LMUL) |
+| Register relations | `vd==vs2`, `vd==vs1`, `vs1==vs2`, all three equal |
+| Integer edges | 12 per SEW: 0, 1, 2, most-negative and +1, most-positive and -1, all-ones and -1, walking odd, walking even, random |
+| Scalar GPR edges | 18 for XLEN=64, including the word boundaries (`Wmax`/`Wmaxp1`/`W80`/`W7F`) and the sign boundaries |
+| Floating-point edges | 13 each for fp16/fp32/fp64 (±0, ±1, ±Inf, ±max, min normal, min subnormal, qNaN, sNaN, random); BF16 uses its own 22-entry table |
+| Immediates | all 32 signed 5-bit values, all 32 unsigned 5-bit values, all 64 unsigned 6-bit values, plus the edge subset of each |
+| Mask patterns | all zero, all ones, VLMAX-1 ones, VLMAX/2+1 ones, random - each emitted under both `vma=0` and `vma=1` |
+| Element-group patterns (vector crypto) | group-wide all zero / all ones / walking odd / walking even / random, plus the 16 sampled per-byte values |
+| Configuration crosses | SEW × LMUL × vl (one element, a middle value, VLMAX), `vta` × `vma`, `vl=0` |
+| CSR preconditions | the sticky `vxsat` precondition {0,1} × whether this round saturates, the five `frm` rounding modes, preset `fflags` |
+
+Cross columns expand as a Cartesian product, e.g. `cr_vs2_vs1_edges` = vs2 edges × vs1 edges × every legal SEW.
+
+**Three, holes are auditable.** `--report` reconciles three sides - matrix, generators and test-set directory. A column that is marked but produces no stimulus, an operand type nobody classifies, or any difference between the matrix rows and the `.cpp`/`.cpp.data` present on disk makes the report exit non-zero, so a hole cannot be overlooked silently.
+
+### Inputs
+
+| Input | Role |
+|-------|------|
+| `COVERPOINTS/<matrix>.csv` | The only non-Python input. One instruction per row, one coverpoint per column, and each cell holds that column's variant marker (empty = not collected) |
+| `scripts/gen_coverpoint_data.py` | Thin CLI entry point |
+| `scripts/coverpoint/` | The implementation package: `consts.py` (encodings and operand-type classes), `edges.py` (edge-value tables), `vtype.py` (SEW/LMUL/vl model), `encode.py` (encoder), `spec.py` (matrix parsing), `case.py` (case emission and register picking), `coverpoints.py` (family-independent generators), `generator.py` (column-to-method routing), `report.py` (reconciliation), `families/` (per-extension encoding tables and family-specific generators) |
+
+The load/store family has one exception: the memory-image size of an indexed form differs per case, so generation reads the corresponding `vector.ldst/<inst>.cpp` for the authoritative constants and sizing expressions.
+
+### Commands
+
+Each test set generates inside its own directory:
+
+```bash
+cd vector.int
+make data                         # Generate every <inst>.cpp.data of the set
+make data -j8                     # In parallel
+make data CASE=vadd.vv            # A single instruction
+make data VLEN=256                # VLEN of the target environment, in bits (default: 128)
+make cleandata                    # Remove the generated .data files
+
+make qemu TEST_ARGS="--data"      # Replay the generated data
+```
+
+The top-level `Makefile` exposes `cleandata`, but generation runs inside a subdirectory (the top-level `TARGETS` does not include `data`).
+
+Call the entry point directly to generate across directories or to run the reconciliation:
+
+```bash
+# Three-way reconciliation: matrix vs generators vs test-set directory
+python3 scripts/gen_coverpoint_data.py --csv COVERPOINTS/Vx.csv --report --set-dir vector.int
+
+python3 scripts/gen_coverpoint_data.py --inst vandn.vv                  # Matrix auto-detected
+python3 scripts/gen_coverpoint_data.py --csv COVERPOINTS/Zvkg.csv --all --output-dir zvkg
+python3 scripts/gen_coverpoint_data.py --inst vadd.vv --seed 42 --dry-run   # Print per-column case counts only
+```
+
+Exactly one of `--inst` / `--all` / `--report`; `--vlen` (bits) and `--vlenb` (bytes) are mutually exclusive and must be a power of two no smaller than 8.
+
+### Test sets already wired up
+
+| Test set | Matrix | Instructions | Cases |
+|----------|--------|-------------:|------:|
+| `vector.int` | `Vx.csv` | 213 | 247,858 |
+| `vector.float` | `Vf.csv` | 101 | 68,045 |
+| `vector.ldst` | `Vls.csv` | 310 | 48,015 |
+| `zvbb` | `Zvbb.csv` | 16 | 11,476 |
+| `zvkned` | `Zvkned.csv` | 11 | 2,065 |
+| `zvbc` | `Zvbc.csv` | 4 | 1,736 |
+| `zvfbfwma` | `Zvfbfwma.csv` | 2 | 1,412 |
+| `zvknh` | `Zvknhb.csv` | 3 | 1,185 |
+| `zvkg` | `Zvkg.csv` | 2 | 471 |
+| `zvksed` | `Zvksed.csv` | 3 | 338 |
+| `zvfbfmin` | `Zvfbfmin.csv` | 2 | 285 |
+| `zvksh` | `Zvksh.csv` | 2 | 236 |
+
+Case counts are measured at `VLEN=128` and move as the generators evolve; treat them as an order of magnitude. The `zvknh` directory is driven by `Zvknhb.csv`, which carries both a SEW=32 and a SEW=64 row per instruction (`Zvknha.csv` is its SEW=32 subset), so one `.data` file serves both collection scopes.
+
+### Caveats
+
+- **The data is tied to VLEN.** vl choices, mask patterns and VLMAX are all derived from the VLEN given at generation time. Regenerate for a different environment (`make data VLEN=256`); replaying 128-bit data on a wider machine does not fail, but properties such as `vl==VLMAX` silently stop holding.
+- **`--seed` only affects the random fill.** The structure - which cases each instruction emits, and their encodings and CSR values - is fixed. In replay mode the `.data` file is the whole stimulus and the ELF's own `--seed` no longer changes any operand, so an independent sample requires regenerating the data.
+- **Incremental builds and staleness.** The prerequisites of `%.cpp.data` are the generator scripts and the matrix of that set, so touching either regenerates the whole set; the case `.cpp` files are **not** prerequisites, which means editing the encoding fields or the DATA key set of a case requires a manual `make cleandata && make data`.
+- **How to tell that the stimulus really lands.** Read the `expect illegal` count on the closing line of a replay. An all-green ELF with zero ERROR lines does not prove that any coverpoint was sampled: the expected-illegal path swallows alignment, EMUL and SEW mistakes, so a case can "pass" while its coverage bin stays empty forever.
 
 ---
 
