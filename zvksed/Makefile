@@ -61,6 +61,24 @@ TEST := $(patsubst %.cpp, %.test, $(SRC_CPP))
 # `make test TEST_ARGS="--abc 123 --xyz 456"`.
 TEST_ARGS ?=
 
+# Coverpoint stimulus data for --data replay, generated from the coverpoint
+# matrix in COVERPOINTS/.  Each ELF reads <its own filename>.data, so the
+# generated files are named <inst>.cpp.data.  VLEN must match the environment
+# the data is replayed in: vl choices, mask patterns and VLMAX are all derived
+# from it (use VLEN=256 for a 256-bit target).
+DATA_GEN := ../scripts/gen_coverpoint_data.py
+DATA_CSV := ../COVERPOINTS/Zvksed.csv
+# The implementation lives in a package next to the entry point, so every
+# module is a prerequisite: editing one has to invalidate the generated data.
+DATA_SRC := $(DATA_GEN) $(wildcard ../scripts/coverpoint/*.py) \
+            $(wildcard ../scripts/coverpoint/families/*.py)
+VLEN ?= 128
+DATA := $(patsubst %.cpp, %.cpp.data, $(SRC_CPP))
+
+ifdef CASE
+DATA := $(CASE).cpp.data
+endif
+
 all: $(EXE_CPP)
 
 %.elf: %.cpp
@@ -105,6 +123,13 @@ ifneq ($(findstring riscv,$(UNAME_M)),)
 else
 	$(error Please run the tests on a RISC-V platform)
 endif
+
+# Coverpoint data generation
+# Usage: make data [CASE=vsm4k.vi] [VLEN=256] [-j8]
+data: $(DATA)
+
+%.cpp.data: $(DATA_SRC) $(DATA_CSV)
+	@python3 $(DATA_GEN) --csv $(DATA_CSV) --vlen $(VLEN) --inst $* --output $@
 
 # Baremetal code generation and build
 # Usage: make baremetal RUNTIME=100 [CASE=xxx]
@@ -198,6 +223,7 @@ help:
 	@echo "  all                - Build all Linux ELF binaries (default)"
 	@echo "  qemu               - Run all tests in QEMU user mode"
 	@echo "  test               - Run all tests on native RISC-V hardware"
+	@echo "  data               - Generate coverpoint .data files for --data replay"
 	@echo "  baremetal-generate - Generate baremetal source files via QEMU user mode"
 	@echo "  baremetal-compile  - Compile generated baremetal sources into ELFs"
 	@echo "  baremetal-run      - Run baremetal ELFs in QEMU system mode (-cpu max)"
@@ -207,13 +233,17 @@ help:
 	@echo "Options:"
 	@echo "  CASE=<name>    - Target a single test case (without .cpp extension)"
 	@echo "                   e.g. make baremetal-generate CASE=vsm4k.vi"
+	@echo "  VLEN=<n>       - VLEN in bits the generated data targets (default: 128)"
+	@echo "                   e.g. make data VLEN=256"
 	@echo "  RUNTIME=<n>    - Number of random iterations for baremetal (default: 100)"
 	@echo "  COMPILER=clang - Use clang instead of gcc"
 	@echo "  DEBUG=1        - Build with -O0 -g for debugging"
 	@echo ""
 	@echo "Examples:"
+	@echo "  make data CASE=vsm4k.vi"
+	@echo "  make qemu TEST_ARGS='--runtime 5000 --data'"
 	@echo "  make baremetal-generate CASE=vsm4k.vi RUNTIME=10"
 	@echo "  make baremetal-run CASE=vsm4k.vi"
 	@echo "  make -j8 baremetal-compile"
 
-.PHONY: help clean test baremetal-generate baremetal-compile baremetal-run baremetal-sail cleandata
+.PHONY: help clean test data baremetal-generate baremetal-compile baremetal-run baremetal-sail cleandata
